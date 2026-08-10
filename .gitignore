@@ -23,3 +23,10 @@ games/colony-flow/
 games/magic-sort/
 games/soccer-superstar/
 games/vita-mahjong/
+
+# fusion games not yet on the launcher — built, but held back from the hosted
+# arcade until they get a card in index.html's FUSIONS list
+fusion_games/crash-course/
+fusion_games/siege-solitaire/
+fusion_games/siege-solitaire-v2/
+fusion_games/undermine/
