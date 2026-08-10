@@ -12,6 +12,7 @@ PLAN.md
 specs/
 tools/
 games/**/NOTES.md
+fusion_games/**/NOTES.md
 
 # build-time backups of original (pre-cutout) sprites
 **/assets/_orig/

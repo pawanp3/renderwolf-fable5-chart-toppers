@@ -1,0 +1,2722 @@
+<!-- Fusion of Disney Solitaire (tri-peaks/pyramid: a card is playable only when the cards
+     covering it are gone) + Kingshot (lanes of raiders advancing on your keep) — working
+     title: Firing Line. ONE added rule: a card's shot lands in the lane underneath it. -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Firing Line</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#0d0f16; }
+  #game { display:block; width:100vw; height:100vh; height:100dvh; touch-action:none;
+          -webkit-user-select:none; user-select:none; -webkit-tap-highlight-color:transparent; }
+  /* Measures the home-indicator strip so the layout can keep out of it. env() is
+     not readable from JS directly, so it gets a zero-width element to live in. */
+  #sab { position:fixed; left:0; bottom:0; width:0; pointer-events:none;
+         height:env(safe-area-inset-bottom, 0px); }
+</style>
+</head>
+<body>
+<a id="arcadeBack" href="../../" aria-label="Back to arcade" style="position:fixed;top:calc(8px + env(safe-area-inset-top));left:calc(8px + env(safe-area-inset-left));z-index:99999;display:flex;align-items:center;gap:4px;height:32px;padding:0 12px 0 8px;border-radius:999px;background:rgba(8,12,26,.62);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.18);color:#fff;font:800 12.5px -apple-system,BlinkMacSystemFont,sans-serif;text-decoration:none;-webkit-tap-highlight-color:transparent;">‹ Arcade</a>
+<div id="sab"></div>
+<canvas id="game"></canvas>
+<script>
+'use strict';
+/* =============================== CONSTANTS ===============================
+   The board is a pyramid deal: row 0 is 4 cards, row 3 is 7 at the base. Card
+   (r,i) is covered by (r+1,i) and (r+1,i+1), so as in tri-peaks you cut from
+   the bottom up.
+
+   Underneath it are three lanes of raiders walking at your gate. The one added
+   rule: A CARD'S SHOT FALLS INTO THE LANE IT IS SITTING OVER. Nothing else
+   about the solitaire changes.
+
+   That turns a chain from "five damage" into "five shots at five particular
+   lanes", chosen for you by the shape of the run you took through the board.
+   The longest chain is often the wrong chain, because all of it lands on a lane
+   that was already clear. And the clock is your FIRING: every card you cut walks
+   every raider one step. Nothing moves while you think, and drawing a new pick
+   costs you ammunition and your chain rather than ground.
+
+   Three lanes, not five, on purpose: the pyramid narrows as you strip it, and
+   with five lanes the top rows could not reach the outer two at all — you would
+   be unable to defend a flank through no fault of your own. Every row of this
+   board spans all three lanes.                                                 */
+const TOP_N = 4, ROWS = 4;                 // rows 0..3 hold 4,5,6,7 cards = 22
+const LANES = 3, CELLS = 7;                // seven steps from the treeline to the gate
+const CHAIN_DMG = 2;                       // each extra link of a chain adds this
+const RANK_TXT = ['', 'A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+const SUITS = ['♠', '♥', '♦', '♣'];
+const SUIT_RED = [false, true, true, false];
+const LANE_COL = ['#5aa9ff', '#ffc45a', '#c07aff'];
+const LANE_RGB = [[90, 169, 255], [255, 196, 90], [192, 122, 255]];
+function rgba(c, a) { return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a + ')'; }
+const FONT = '-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif';
+const LS_BEST = 'firingLineBest';
+const TOUCH_MIN = 44;               // BUILD_GUIDE's hard floor for a tap target
+
+const START_HP = 100;
+// Strict ±1 with the ace wrapping K-A-2, which is what tri-peaks actually is.
+// An earlier build also allowed equal ranks; that is not a tri-peaks rule (it is
+// closer to Pyramid, a different game) and it was only ever in here as a lazy way
+// to keep the number of legal cuts up. It stays out. The cost of keeping it out is
+// paid in the wave spec below, not in the matching rule — see the note there.
+const EQUAL_OK = false;
+// roster = raiders in the wave, rate = arrivals per tap, hp/dmg per raider,
+// lo/hi = the rank band (which is also the damage band — a King is a big shell),
+// dens = how much of the pyramid is dealt; the gaps uncover the rows behind.
+// The rate is fractional on purpose. One arrival every 2 taps leaves the lanes
+// empty ~40% of the time and a shot into an empty lane is a wasted turn; one
+// every tap outruns any possible rate of fire. The interesting density is
+// between the two integers, so it has to be a rate, not an interval.
+// stock = cards in the pile, reload = how many a REGROUP hands back (and how
+// long you get before the next one costs you ground again)
+// floor = how many raiders the road is never allowed to drop below while the
+// roster still has bodies in it. The rate above is an average, and an average
+// says nothing about the gap AFTER a kill: measured, the road was completely
+// empty on 8.7% of turns, once for 13 turns straight. A turn with nothing on the
+// road is a turn where your shot can only crater, which is the least interesting
+// turn the game has. The floor pulls the next arrival forward instead of adding
+// one — the roster is fixed, so this front-loads pressure, it does not add it.
+// The floor had to go UP once the draw became the clock, and it is now the single
+// most load-bearing number here. A chain fires into a FROZEN road: nothing walks,
+// nothing arrives, between the first link and the last. Raiders die in about one
+// shot, so a chain of three clears every target it can see and dumps the rest into
+// craters — two thirds of all shots were landing on an empty lane, against 28%
+// under the old clock. Raising the floor was the only lever that moved it (63% ->
+// 48% -> 40% at floors 1, 2, 3); arrival rate barely touched it, because the
+// problem is not how fast the road refills but that it does not refill AT ALL
+// while a chain is running. Floor 2/3/3 also cuts a run from 220 taps to ~160.
+// Re-cut when the clock moved onto the draw. The rank band is a rank WIDER (5,
+// not 4), which makes all five pieces of ordnance appear from the first wave
+// instead of only the last. `rate` and `hp` both went UP: with the pile absorbing
+// bad luck the player now fires about 2.6 shots per step, which is gentler than
+// the old clock's 1.0, so the raiders had to be given the difference back or every
+// bot won every run. dmg followed, 9/11/13 -> 11/13/15.
+// The pile is much deeper than it was (24, refilling 18) and that is not only
+// cosmetic: the rummage's safety cap is stock+reload, so a deeper pile is also a
+// more thorough search. Going from 10 to 24 moved the skilled bots from 72% to 90%
+// on its own, which is worth knowing before anyone "tidies" these two numbers.
+// At the old size of 10 a REGROUP also fired roughly every third draw, far too
+// often for something that is supposed to read as an event.
+const WAVES = [
+  { roster: 14, rate: 0.550, hp: 16, dmg: 11, lo: 3, hi:  7, stock: 24, reload: 18, dens: 0.80, floor: 2 },
+  { roster: 18, rate: 0.595, hp: 20, dmg: 13, lo: 5, hi:  9, stock: 24, reload: 18, dens: 0.78, floor: 3 },
+  { roster: 22, rate: 0.640, hp: 24, dmg: 15, lo: 7, hi: 11, stock: 24, reload: 18, dens: 0.76, floor: 3 }
+];
+
+/* ============================ PURE GAME LOGIC ============================ */
+let nextId = 1;
+function rowN(r) { return TOP_N + r; }
+function newCard(lo, hi) {
+  return { rank: lo + ((Math.random() * (hi - lo + 1)) | 0),
+           suit: (Math.random() * 4) | 0, id: nextId++, shake: 0 };
+}
+function ranksMatch(a, b) {
+  const d = Math.abs(a - b);
+  if (d === 1 || d === 12) return true;    // ace wraps K-A-2
+  return EQUAL_OK && d === 0;
+}
+function cutList(rank) {
+  const out = [];
+  for (let r = 1; r <= 13; r++) if (ranksMatch(rank, r)) out.push(r);
+  return out;
+}
+function chainScore(n) { return 60 + 40 * (n - 1); }
+
+// ── the stride ──────────────────────────────────────────────────────────────
+// Six poses covering ONE full cycle, which is two footfalls. A raider moves one
+// cell per advance, so a cell-step is half a cycle: three frames, and which three
+// alternates. That is what makes him step left, right, left instead of running a
+// whole double-step every time the road moves.
+const WALK_N = 6;
+const WALK_HALF = WALK_N / 2;
+// Long enough to read as a walk, short enough that a fast player never waits on
+// it. Taps land ~700ms apart at speed, so this finishes well before the next one.
+const STEP_MS = 340;
+// ── standing ────────────────────────────────────────────────────────────────
+// Five poses of a man breathing, waiting for the road to move. This is the one
+// thing on the board that runs on its own clock, and it is allowed to because it
+// says nothing: he is in the same place, at the same size, holding the same axe.
+// The rule this game keeps is that nothing that CARRIES INFORMATION moves while
+// you think — the road, the pile, the hand. A raider who is visibly breathing
+// makes the road look occupied rather than paused, and the moment you tap, the
+// difference between breathing and walking is unmistakable.
+const IDLE_N = 5;
+// The source cycle is 32 frames of 24fps video — a 1.33s sway, so each of the five
+// poses holds ~265ms. Play it at the speed it was drawn at: slower and the motion
+// stops reading as motion (the eye responds to rate, not just to distance), faster
+// and he pants.
+const IDLE_MS = 265;
+// Round and round, in the order it was drawn. A ping-pong (0 1 2 3 4 3 2 1) was
+// tried here and taken back out: the canvas said the seam that closes the loop
+// changed 22% of his pixels against 11-14% for the other pose steps, which would
+// have been a hitch worth removing — but that comparison spanned a second of wall
+// clock and most of the 22% was the torchlight drifting, not the pose. Measured in
+// sprite space with no scene in the way, the seam is 10.3 against adjacent gaps of
+// 2.2 to 9.7. There is no hitch, and this is a circulating motion rather than a
+// there-and-back, so bouncing it would replay half the cycle backwards for nothing.
+function idlePose(k, t) {
+  // `phase` is a per-raider offset in MILLISECONDS, not in poses, so the men are
+  // scattered across the cycle rather than landing on a few shared positions.
+  // Three raiders swaying in lockstep is a chorus line, and reads worse than not
+  // moving at all — it turns three men into one animated object.
+  const i = Math.floor((t + (k.phase || 0)) / IDLE_MS);
+  return idleFrames[((i % IDLE_N) + IDLE_N) % IDLE_N];
+}
+// Where a raider actually IS, in cells, as a float — his logical cell is the one
+// he is walking to. The game is turn-based and nothing moves while you think, so
+// for most of the frame budget this returns the integer and costs nothing.
+function visCell(k, t) {
+  if (k.stepT == null) return k.cell;
+  const p = (t - k.stepT) / STEP_MS;
+  if (p >= 1) return k.cell;
+  if (p <= 0) return k.stepFrom;
+  const e = p * p * (3 - 2 * p);           // smoothstep: he leans off and settles
+  return k.stepFrom + (k.cell - k.stepFrom) * e;
+}
+// Start a step from wherever he is standing RIGHT NOW, not from the cell he was
+// last assigned. Tap the pile twice inside 340ms and the first walk is still in
+// flight; taking k.cell as the origin would snap him forward to finish a step he
+// never took, which is a visible jump at exactly the moment the player is
+// watching the road to see what their tap did.
+function beginStep(k, t) {
+  k.stepFrom = visCell(k, t);
+  k.cell++;
+  k.stepT = t;
+  k.steps = (k.steps || 0) + 1;
+}
+
+/* ============================== ASSET LOADING ============================ */
+// All WebP. The set was PNG until a second art style had to fit beside it and
+// 2.2MB became 4.4MB against a ~2.5MB budget. Re-encoded at q94 for anything
+// magenta-keyed and q88 for the opaque pieces, the whole set is 560KB — the
+// raider's walk strip alone went 352KB to 70KB. Lossy compression on a key
+// colour is exactly the thing keyMagentaDespill was written for, and the edge
+// was checked frame by frame after the conversion rather than assumed.
+//
+// Two directories, 19 identically-named files each (assets/ also carries
+// icon.png, the launcher icon — never loaded here). IMG_FILES holds bare
+// filenames rather than paths so loadAssets can prefix whichever style is
+// active; the alternative, two full copies of this object, is the kind of
+// duplication that goes stale the next time a filename changes.
+const IMG_FILES = {
+  bg: 'bg-battlefield.webp', keep: 'keep-tower.webp',
+  hero: 'hero-knight.webp', bandit: 'enemy-bandit.webp',
+  slash: 'fx-slash.webp', face: 'card-face.webp',
+  back: 'card-back.webp', weapons: 'weapons.webp',
+  walk: 'raider-walk.webp', idle: 'raider-idle.webp',
+  uiPlate: 'ui-plate.webp', uiBtn: 'ui-btn.webp',
+  uiBanner: 'ui-banner.webp', uiCrest: 'ui-crest.webp',
+  uiHud: 'ui-hud.webp', uiTray: 'ui-tray.webp',
+  uiWall: 'ui-wall.webp', uiBar: 'ui-bar.webp',
+  uiBadge: 'ui-badge.webp'
+};
+// Two complete art sets, name-for-name identical: assets/ is the original
+// grimdark iron-and-oak set, assets-bright/ is a bright cartoon casual-mobile
+// pass generated the same way (see art-pipeline-genart.md). `pal` is every
+// text colour this file used to hardcode at its call site, tuned for dark
+// art everywhere it's drawn straight over a sprite (a gold candy button, a
+// cream parchment plate, honey-coloured wood) — grim's values are the file's
+// ORIGINAL hardcoded literals, moved here verbatim, not retuned; the no-op
+// is provable by screenshot (see NOTES.md). See the call sites themselves
+// (button(), drawTitle, drawHUD, drawPanel, drawGate, the raider hp text)
+// for which field lands where.
+const STYLES = {
+  grim: {
+    dir: 'assets/', label: 'Grimdark',
+    pal: {
+      btnLabel: '#ffe9c9', btnSub: 'rgba(255,233,201,0.78)', btnLabelShadow: 'rgba(15,8,3,0.85)',
+      bannerWord: '#ffe9c9', bannerTag: 'rgba(255,233,201,0.72)',
+      word: '#9fd0ff', tag: 'rgba(255,255,255,0.55)',
+      lineWhite: '#ffffff', lineGreen: '#9fe0b4', linePurple: '#c9b6ff', lineBlue: '#a8c8ff',
+      clearedHead: '#8ff0b0', clearedStat: '#a8c8ff', clearedScore: '#fff',
+      overHeadGood: '#8ff0b0', overHeadBad: '#ff9a86', overScore: '#fff',
+      overBestNew: '#ffd97a', overBestDim: 'rgba(255,255,255,0.55)', overStat: 'rgba(255,255,255,0.55)',
+      hudWave: '#a8c8ff', hudScore: '#fff', hudBest: 'rgba(255,255,255,0.45)',
+      hudHp: '#fff', hudKeep: 'rgba(168,200,255,0.8)',
+      panelPick: '#a8c8ff', panelNew: '#a8c8ff', panelCuts: '#9fe0b4',
+      panelAdvance: '#ffb0a6', panelAdvancePress: '#fff0c0',
+      chainDim: '#7c869a', chainLeft: '#8fa0bc',
+      gateLabel: 'rgba(255,205,180,0.72)',
+      gateBase: ['#2b2721', '#1a1713', '#100e0c'],
+      wash: 'rgba(6,9,16,0.50)', vignette: 'rgba(0,0,0,0.62)',
+      raiderHp: 'rgba(223,230,239,0.88)', raiderHpShadow: null
+    }
+  },
+  bright: {
+    dir: 'assets-bright/', label: 'Bright',
+    // Every one of these is a dark ink, because every one of these sits on
+    // art that is now light: gold candy button, cream parchment plate,
+    // honey wood HUD/tray. The two exceptions are `word`/`tag` — the
+    // no-banner title fallback — which stay LIGHT on purpose: that text is
+    // drawn straight onto veil(), a near-black curtain painted over the
+    // background before anything else, and the curtain darkens the scene
+    // the same way regardless of which art set is under it. See NOTES.md
+    // for the raider hp number, which took a shadow instead of a recolour.
+    pal: {
+      btnLabel: '#3f2708', btnSub: 'rgba(63,39,8,0.75)', btnLabelShadow: null,
+      bannerWord: '#3d2a14', bannerTag: 'rgba(61,42,20,0.72)',
+      word: '#fff3da', tag: 'rgba(255,255,255,0.65)',
+      lineWhite: '#3d2a14', lineGreen: '#1f6b3a', linePurple: '#5b3a8a', lineBlue: '#23405e',
+      clearedHead: '#1f6b3a', clearedStat: '#23405e', clearedScore: '#3d2a14',
+      overHeadGood: '#1f6b3a', overHeadBad: '#8a2f1f', overScore: '#3d2a14',
+      overBestNew: '#8a4a1f', overBestDim: 'rgba(61,42,20,0.62)', overStat: 'rgba(61,42,20,0.62)',
+      hudWave: '#4a2e12', hudScore: '#3f2708', hudBest: 'rgba(63,39,8,0.55)',
+      hudHp: '#3f2708', hudKeep: 'rgba(63,39,8,0.78)',
+      panelPick: '#4a2e12', panelNew: '#4a2e12', panelCuts: '#1f6b3a',
+      // Not on the enumerated list, but found the same way everything else in
+      // this file gets found: rendered, then looked at. "they advance" sits in
+      // the exact same slot as "cuts ..." (see the comment at that call site —
+      // the two are meant to read side by side) and was left on its original
+      // salmon/cream pair, which measures a 1.3:1 contrast ratio against honey
+      // wood — effectively invisible, not just weaker. The CHAIN box's dim
+      // state (`chainDim`, the far more common state — it's dim exactly when
+      // there's no bonus to show) was the same failure at 1.7:1. Both get the
+      // same dark-ink treatment as everything else on this tray.
+      panelAdvance: '#8a2f1f', panelAdvancePress: '#6b4408',
+      chainDim: 'rgba(61,42,20,0.62)', chainLeft: 'rgba(61,42,20,0.55)',
+      gateLabel: '#3d2a14',
+      gateBase: ['#9db3c4', '#8098ac', '#6d8497'],
+      wash: 'rgba(20,26,40,0.13)', vignette: 'rgba(10,20,40,0.30)',
+      raiderHp: 'rgba(223,230,239,0.88)', raiderHpShadow: 'rgba(0,0,0,0.85)'
+    }
+  }
+};
+// localStorage key follows the LS_BEST pattern below, separate key, same
+// try/catch — a private-browsing tab or a full storage quota throws on
+// getItem/setItem, and losing the style choice is a much smaller failure
+// than losing the game to an uncaught exception.
+const LS_STYLE = 'firingLineStyle';
+let artStyle = 'grim';
+try {
+  const s = localStorage.getItem(LS_STYLE);
+  if (s && STYLES[s]) artStyle = s;
+} catch (e) {}
+// Shorthand for the active style's colour table — every call site below reads
+// `pal().xxx` rather than reaching into STYLES[artStyle].pal directly, so a
+// switch mid-render (see setStyle) never has a call site holding a stale
+// direct reference to the old style's object.
+function pal() { return STYLES[artStyle].pal; }
+// The fallback chrome (BUILD_GUIDE hard requirement #5 — plate()'s translucent
+// box, drawHUD's flat gradient, drawPanel's flat tray, drawGate's flat
+// battlements) is drawn identically in both styles, verbatim, and it is DARK,
+// because that's what it always was. bright's palette is full of dark inks
+// picked to hold against bright's LIGHT art — put those same inks on the
+// still-dark fallback and they disappear, which is exactly what a real
+// "null every sprites.uiXxx" pass turned up (see NOTES.md). So every call
+// site that draws text over a piece of chrome that has a flat-fallback path
+// asks this instead of pal() directly: if the art behind the text didn't
+// load, use grim's palette regardless of which style is selected, because
+// grim's values are the ones that have always been tuned for a dark box.
+function inkPal(spriteKey) { return sprites[spriteKey] ? pal() : STYLES.grim.pal; }
+const sprites = { bg: null, keep: null, hero: null, bandit: null, slash: null,
+                  face: null, back: null, weapons: null, walk: null, idle: null,
+                  uiPlate: null, uiBtn: null, uiBanner: null, uiCrest: null,
+                  uiHud: null, uiTray: null, uiWall: null, uiBar: null, uiBadge: null };
+let weaponCells = null;                    // the five ordnance icons, sliced out
+let walkFrames = null;                     // the raider's stride, six poses wide
+let idleFrames = null;                     // and him standing, breathing, waiting
+const rawStrips = { walk: null, idle: null };   // cut, awaiting a shared trim
+
+function loadImage(src) {
+  return new Promise(res => {
+    const img = new Image();
+    let done = false;
+    const finish = v => { if (!done) { done = true; res(v); } };
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
+    setTimeout(() => finish(null), 6000);
+    img.src = src;
+  });
+}
+function keyMagenta(img) {
+  const cv = document.createElement('canvas');
+  cv.width = img.width; cv.height = img.height;
+  const cx = cv.getContext('2d');
+  cx.drawImage(img, 0, 0);
+  const d = cx.getImageData(0, 0, cv.width, cv.height);
+  const p = d.data;
+  for (let i = 0; i < p.length; i += 4)
+    if (p[i] > 180 && p[i + 2] > 150 && p[i + 1] < 120) p[i + 3] = 0;
+  cx.putImageData(d, 0, 0);
+  return cv;
+}
+// ui-btn is a pill, and the generator drew it on WHITE rather than on the flat
+// dark surround the other plate got: a one-pixel white frame around the whole
+// sheet, plus white fill in the four corners outside the pill. That is 1038
+// pixels, 0.9% of the image, and measured at zero inside the button face. Drawn
+// straight it put a hard cream border and four bright corner squares around every
+// button on the screen, which reads as a rendering fault rather than as art. The
+// first fix attempted was softening the amber CTA glow, on the theory that the
+// glow was spilling past the art — wrong culprit, and worth saying so, because
+// the glow looked exactly guilty enough to keep tuning for a while.
+//
+// This keys by CONNECTIVITY, not by colour alone: a flood fill inward from the
+// four borders, crossing only bright-and-grey pixels. A first version keyed every
+// bright grey pixel anywhere in the sheet, which is safe on gunmetal — the
+// brightest thing inside that art is a bronze highlight at (190,157,125), 65 wide
+// between its channels, so nothing inside qualified. It stops being safe the
+// moment a second art style exists. The bright casual set is glossy: white
+// specular highlights all over the button face, exactly the colour this is
+// hunting, and a colour-only key would have punched holes through the middle of
+// every one of them. Background is background because it reaches the edge of the
+// frame, so that is what the test should actually ask.
+//
+// The 200-225 band is a soft edge rather than a second pass: those pixels are the
+// antialiased rim between the pill and its surround, they get partial alpha, and
+// the fill does not continue through them, so the interior is never entered.
+// Without the ramp the rim survives as a thin bright outline doing a quieter
+// version of what the corners were doing.
+function keyNearWhite(img) {
+  const cv = document.createElement('canvas');
+  cv.width = img.width; cv.height = img.height;
+  const cx = cv.getContext('2d');
+  cx.drawImage(img, 0, 0);
+  const w = cv.width, h = cv.height;
+  const d = cx.getImageData(0, 0, w, h), p = d.data;
+  const grey = i => {
+    const lo = Math.min(p[i], p[i + 1], p[i + 2]), hi = Math.max(p[i], p[i + 1], p[i + 2]);
+    return hi - lo > 26 ? -1 : lo;              // -1 means coloured, so it is art
+  };
+  const seen = new Uint8Array(w * h);
+  const stack = [];
+  for (let x = 0; x < w; x++) { stack.push(x, x + (h - 1) * w); }
+  for (let y = 0; y < h; y++) { stack.push(y * w, w - 1 + y * w); }
+  while (stack.length) {
+    const q = stack.pop();
+    if (seen[q]) continue;
+    seen[q] = 1;
+    const i = q * 4, lo = grey(i);
+    if (lo < 200) continue;                     // coloured or dark: the fill stops here
+    if (lo > 225) p[i + 3] = 0;
+    else { p[i + 3] = Math.min(p[i + 3], Math.round(255 * (225 - lo) / 25)); continue; }
+    const x = q % w, y = (q / w) | 0;
+    if (x > 0) stack.push(q - 1);
+    if (x < w - 1) stack.push(q + 1);
+    if (y > 0) stack.push(q - w);
+    if (y < h - 1) stack.push(q + w);
+  }
+  cx.putImageData(d, 0, 0);
+  return cv;
+}
+// Two of the new UI sheets (ui-bar, ui-wall) sit on an OPAQUE backdrop rather
+// than magenta, and neither keyMagenta nor keyNearWhite fits: the backdrop
+// isn't a known chroma colour, and it isn't uniformly bright the way ui-btn's
+// white frame was — ui-wall's backdrop is SKY, a mid grey-blue, and ui-bar's
+// is a vignette that itself shifts by a dozen-plus levels from corner to
+// middle. What both share is topology, not colour: the backdrop always
+// touches the frame's edge and the art never does. So this floods inward
+// from the border like keyNearWhite, but tests each pixel against the colour
+// of the BORDER PIXEL THAT FOUND IT rather than one shared reference — the
+// only way a single tolerance can cover a flat sky and a vignette that
+// visibly isn't flat without also being loose enough to eat the art the
+// backdrop borders. Averaging the corners into one seed was tried first (on
+// paper, before writing it) and rejected for the same reason: a seed that is
+// the average of (105,120,128) sky-top and (29,33,39) stone-bottom is a
+// colour that exists nowhere in the image, so nothing would key at all.
+//
+// `sides` picks which edges are allowed to seed. ui-wall needs 'top' only:
+// its bottom border is stone, not sky (measured (29,33,39), nothing like the
+// tolerance that separates sky from the stone under the merlons), so seeding
+// from all four sides would flood the wall from the bottom up using the
+// stone's own colour as a perfectly valid regional seed — there is nothing
+// wrong with that seed in isolation, the bug is only that it is sitting on
+// backdrop-shaped topology while actually being foreground. Restricting
+// which borders may seed at all is the fix; no colour test could tell the
+// difference, because locally the stone doesn't look any less uniform than
+// the sky does.
+function keyBackdrop(img, sides, tol) {
+  const cv = document.createElement('canvas');
+  cv.width = img.width; cv.height = img.height;
+  const cx = cv.getContext('2d');
+  cx.drawImage(img, 0, 0);
+  const w = cv.width, h = cv.height;
+  const d = cx.getImageData(0, 0, w, h), p = d.data;
+  const seen = new Uint8Array(w * h);
+  // One flood, many seeds: every border pixel starts its own region anchored
+  // to its OWN colour, carried unchanged as the region grows — not the
+  // colour of whichever neighbour let a pixel in, which would let the fill
+  // drift step by step across a gradient far past `tol` from where it
+  // started. Parallel arrays rather than one array of objects: this runs
+  // once at load on a ~110K-pixel sheet, and there's no reason to hand the
+  // GC a small object per queued pixel when four numbers say the same thing.
+  const qi = [], qr = [], qg = [], qb = [];
+  const seed = i => {
+    if (seen[i]) return;
+    const px = i * 4;
+    qi.push(i); qr.push(p[px]); qg.push(p[px + 1]); qb.push(p[px + 2]);
+  };
+  if (sides === 'top' || sides === 'all') for (let x = 0; x < w; x++) seed(x);
+  if (sides === 'all') {
+    for (let x = 0; x < w; x++) seed(x + (h - 1) * w);
+    for (let y = 0; y < h; y++) { seed(y * w); seed(w - 1 + y * w); }
+  }
+  let head = 0;
+  while (head < qi.length) {
+    const i = qi[head], sr = qr[head], sg = qg[head], sb = qb[head];
+    head++;
+    if (seen[i]) continue;
+    const px = i * 4;
+    if (Math.abs(p[px] - sr) > tol || Math.abs(p[px + 1] - sg) > tol ||
+        Math.abs(p[px + 2] - sb) > tol) continue;      // outside tolerance: fill stops here
+    seen[i] = 1;
+    p[px + 3] = 0;
+    const x = i % w, y = (i / w) | 0;
+    if (x > 0 && !seen[i - 1]) { qi.push(i - 1); qr.push(sr); qg.push(sg); qb.push(sb); }
+    if (x < w - 1 && !seen[i + 1]) { qi.push(i + 1); qr.push(sr); qg.push(sg); qb.push(sb); }
+    if (y > 0 && !seen[i - w]) { qi.push(i - w); qr.push(sr); qg.push(sg); qb.push(sb); }
+    if (y < h - 1 && !seen[i + w]) { qi.push(i + w); qr.push(sr); qg.push(sg); qb.push(sb); }
+  }
+  cx.putImageData(d, 0, 0);
+  return cv;
+}
+function trimAlpha(cv) {
+  const cx = cv.getContext('2d');
+  const d = cx.getImageData(0, 0, cv.width, cv.height).data;
+  let x0 = cv.width, y0 = cv.height, x1 = -1, y1 = -1;
+  for (let y = 0; y < cv.height; y++)
+    for (let x = 0; x < cv.width; x++)
+      if (d[(y * cv.width + x) * 4 + 3] > 24) {
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+  if (x1 < 0) return cv;
+  const out = document.createElement('canvas');
+  out.width = x1 - x0 + 1; out.height = y1 - y0 + 1;
+  out.getContext('2d').drawImage(cv, -x0, -y0);
+  return out;
+}
+// The weapons are drawn at ~30px from a 170px cell, which is a hard enough
+// downscale that the ANTI-ALIASED RIM matters. Those rim pixels are a half-magenta
+// that clears the key threshold above and survives; the browser then averages them
+// into the outline and the whole icon reads violet. So the sheet gets a despill on
+// top of the key: every surviving pixel gives up whatever magenta it is carrying,
+// and gives up the same amount of alpha with it. Charcoal, brass, grey and cream
+// have no magenta to give and come through untouched. Measured on this sheet the
+// ink's r-g bias falls from 20 to 9 — from violet to neutral.
+function keyMagentaDespill(img) {
+  const cv = keyMagenta(img);
+  const cx = cv.getContext('2d');
+  const d = cx.getImageData(0, 0, cv.width, cv.height), p = d.data;
+  for (let i = 0; i < p.length; i += 4) {
+    if (!p[i + 3]) continue;
+    const spill = Math.min(p[i], p[i + 2]) - p[i + 1];
+    if (spill <= 0) continue;
+    p[i] -= spill; p[i + 2] -= spill;
+    p[i + 3] = Math.max(0, p[i + 3] - spill);
+  }
+  cx.putImageData(d, 0, 0);
+  return cv;
+}
+// Picks a keying strategy by MEASURING the sheet, not by asking which style
+// is loaded. The two art sets do not agree on what surrounds a keyed shape —
+// grimdark's ui-btn sits on near-white, bright's sits on magenta; grimdark's
+// ui-bar sits on a dark olive vignette, bright's on magenta; both ui-walls
+// sit on an opaque sky. A routing table keyed on `artStyle` would need one
+// entry per (asset, style) pair and would silently go stale the next time
+// either set's generator output changed — this instead reads the actual
+// pixels of whatever file loaded and answers the question the keyers
+// themselves already answer individually, once, up front.
+//
+// Eight samples: four corners, four edge midpoints. Four corners alone would
+// misfire on ui-bar, whose vignette is dark in the corners and only lighter
+// toward the middle of each edge — losing the edge samples would call a
+// vignette "not bright" for the wrong reason. But eight samples also means
+// the near-white test below can't require a strict majority: ui-btn's own
+// near-white surround (see keyNearWhite's comment) is white ONLY at the four
+// TRUE corners of the sheet — the pill very nearly fills the frame, so all
+// four edge midpoints land back on the bronze bevel, on the art. That's
+// exactly half of eight, not more than half, so both the magenta and the
+// near-white tests fire at >= half rather than a strict majority — otherwise
+// the asset keyNearWhite was written for would fail this function's own
+// detector for it.
+function borderSamples(img) {
+  const cv = document.createElement('canvas');
+  cv.width = img.width; cv.height = img.height;
+  const cx = cv.getContext('2d');
+  cx.drawImage(img, 0, 0);
+  const w = cv.width, h = cv.height;
+  const d = cx.getImageData(0, 0, w, h).data;
+  const at = (x, y) => { const i = (y * w + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+  return [at(0, 0), at(w - 1, 0), at(0, h - 1), at(w - 1, h - 1),
+          at((w / 2) | 0, 0), at((w / 2) | 0, h - 1),
+          at(0, (h / 2) | 0), at(w - 1, (h / 2) | 0)];
+}
+function keyAuto(img, sides, tol) {
+  const samples = borderSamples(img);
+  let magenta = 0, near = 0;
+  for (const [r, g, b] of samples) {
+    if (r > 180 && b > 150 && g < 120) magenta++;        // same test as keyMagenta
+    else {
+      const lo = Math.min(r, g, b), hi = Math.max(r, g, b);
+      if (lo > 200 && hi - lo <= 26) near++;              // same test as keyNearWhite
+    }
+  }
+  if (magenta >= samples.length / 2) return keyMagentaDespill(img);
+  if (near >= samples.length / 2) return keyNearWhite(img);
+  return keyBackdrop(img, sides, tol);
+}
+// The five weapons are generated as ONE sheet (3 x 2, last cell blank) rather than
+// as five files. A single generation is the only way to guarantee the icons share
+// a palette and a line weight; five separate calls drift apart, and these sit side
+// by side on the board where any drift is obvious. Cells are cut on exact
+// thirds/halves — the sheet's faint cell seams are a darker magenta but still fall
+// inside the key tolerance above, so they disappear with the background.
+function sliceSheet(cv, cols, rows, n) {
+  const cw = cv.width / cols, ch = cv.height / rows, out = [];
+  for (let i = 0; i < n; i++) {
+    const c = document.createElement('canvas');
+    c.width = Math.round(cw); c.height = Math.round(ch);
+    c.getContext('2d').drawImage(cv, Math.round((i % cols) * cw),
+                                 Math.round(Math.floor(i / cols) * ch),
+                                 c.width, c.height, 0, 0, c.width, c.height);
+    out.push(trimAlpha(c));
+  }
+  return out;
+}
+// A strip of animation frames, cut into equal cells. Cutting is all this does —
+// the trim is deliberately somebody else's job, see trimTogether.
+function cutStrip(cv, n) {
+  const cw = Math.round(cv.width / n), ch = cv.height, cells = [];
+  for (let i = 0; i < n; i++) {
+    const c = document.createElement('canvas');
+    c.width = cw; c.height = ch;
+    c.getContext('2d').drawImage(cv, i * cw, 0, cw, ch, 0, 0, cw, ch);
+    cells.push(c);
+  }
+  return cells;
+}
+// Trim every cell of every strip to ONE bounding box, which is the whole
+// difference between an animation and a twitch. trimAlpha per cell (what
+// sliceSheet does, correctly, for icons that never sit next to each other) gives
+// each pose its own box, and since drawSprite anchors bottom-centre and scales to
+// a fixed height, a pose whose box is four pixels shorter is drawn four pixels
+// BIGGER and lands somewhere else. The raider would grow, shrink and slide.
+//
+// It takes ALL the strips at once for the same reason it takes all the cells at
+// once. The walk and the idle are two clips of one man, cut from one crop rect so
+// they arrive at one scale; trimming them separately would hand each its own box
+// and undo that, and he would change size every time he stopped walking — a pop
+// at the end of every step, which is worse than the per-cell jitter this is
+// really about, because it happens on a beat and the eye is drawn to it.
+function trimTogether(strips) {
+  let x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1;
+  for (const cells of strips)
+    for (const c of cells) {
+      const cw = c.width, ch = c.height;
+      const d = c.getContext('2d').getImageData(0, 0, cw, ch).data;
+      for (let y = 0; y < ch; y++)
+        for (let x = 0; x < cw; x++)
+          if (d[(y * cw + x) * 4 + 3] > 24) {
+            if (x < x0) x0 = x; if (x > x1) x1 = x;
+            if (y < y0) y0 = y; if (y > y1) y1 = y;
+          }
+    }
+  if (x1 < 0) return strips;
+  return strips.map(cells => cells.map(c => {
+    const o = document.createElement('canvas');
+    o.width = x1 - x0 + 1; o.height = y1 - y0 + 1;
+    o.getContext('2d').drawImage(c, -x0, -y0);
+    return o;
+  }));
+}
+function roundRect(cx, x, y, w, h, r) {
+  cx.beginPath();
+  cx.moveTo(x + r, y);
+  cx.arcTo(x + w, y, x + w, y + h, r);
+  cx.arcTo(x + w, y + h, x, y + h, r);
+  cx.arcTo(x, y + h, x, y, r);
+  cx.arcTo(x, y, x + w, y, r);
+  cx.closePath();
+}
+function fallbackBandit() {
+  const s = 128, cv = document.createElement('canvas');
+  cv.width = s; cv.height = s;
+  const cx = cv.getContext('2d');
+  cx.fillStyle = '#4a3b30';
+  roundRect(cx, s * 0.16, s * 0.58, s * 0.68, s * 0.42, s * 0.16); cx.fill();
+  cx.fillStyle = '#3b2f2a';
+  cx.beginPath(); cx.arc(s * 0.5, s * 0.44, s * 0.28, 0, Math.PI * 2); cx.fill();
+  cx.fillStyle = '#140f0c';
+  cx.beginPath(); cx.arc(s * 0.5, s * 0.47, s * 0.19, 0, Math.PI * 2); cx.fill();
+  cx.fillStyle = '#ffd75e';
+  cx.beginPath(); cx.arc(s * 0.43, s * 0.47, s * 0.032, 0, Math.PI * 2); cx.fill();
+  cx.beginPath(); cx.arc(s * 0.57, s * 0.47, s * 0.032, 0, Math.PI * 2); cx.fill();
+  return cv;
+}
+function fallbackHero() {
+  const s = 128, cv = document.createElement('canvas');
+  cv.width = s; cv.height = s;
+  const cx = cv.getContext('2d');
+  cx.strokeStyle = '#dfe6ef'; cx.lineWidth = s * 0.07;
+  cx.beginPath(); cx.moveTo(s * 0.80, s * 0.06); cx.lineTo(s * 0.58, s * 0.55); cx.stroke();
+  cx.fillStyle = '#6b7484';
+  roundRect(cx, s * 0.28, s * 0.42, s * 0.44, s * 0.56, s * 0.14); cx.fill();
+  cx.fillStyle = '#8c96a6';
+  cx.beginPath(); cx.arc(s * 0.5, s * 0.34, s * 0.19, 0, Math.PI * 2); cx.fill();
+  cx.fillStyle = '#241c14';
+  cx.fillRect(s * 0.36, s * 0.31, s * 0.28, s * 0.06);
+  return cv;
+}
+function fallbackKeep() {
+  const w = 192, h = 256, cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const cx = cv.getContext('2d');
+  cx.fillStyle = '#5d5449'; cx.fillRect(w * 0.14, h * 0.26, w * 0.72, h * 0.74);
+  cx.fillStyle = '#6d6357';
+  for (let i = 0; i < 5; i++) cx.fillRect(w * (0.14 + i * 0.15), h * 0.18, w * 0.10, h * 0.10);
+  cx.fillStyle = '#3a2f26';
+  roundRect(cx, w * 0.36, h * 0.60, w * 0.28, h * 0.40, w * 0.14); cx.fill();
+  cx.fillStyle = 'rgba(255,190,90,0.85)';
+  cx.fillRect(w * 0.26, h * 0.40, w * 0.10, h * 0.10);
+  cx.fillRect(w * 0.64, h * 0.40, w * 0.10, h * 0.10);
+  return cv;
+}
+let artLimited = false;
+// Bumped on every call, so a switch mid-load can tell whether it's still the
+// newest one by the time its images land. Needed because loadAssets is what
+// setStyle() re-runs on every chip tap: two taps inside one load (or one tap
+// during the very first load) put two calls of this function in flight at
+// once, and loadImage's own 6s timeout means the FIRST one can resolve AFTER
+// the SECOND — the older, slower call would otherwise commit its own
+// (now-stale) sprites over the newer ones a frame or two after the switch
+// already looked finished. Every mutation below the `await` is synchronous,
+// so one check right after it is enough to make the whole assignment phase
+// atomic against a newer call.
+let loadGen = 0;
+async function loadAssets() {
+  const myGen = ++loadGen;
+  // walkFrames/idleFrames/weaponCells/rawStrips are otherwise only touched
+  // deep inside the loop below, and only when the incoming file decodes and
+  // keys cleanly. If a style switch hands this function a set with no usable
+  // walk/idle strips, nothing below would ever null the OLD strips out — the
+  // raider would keep animating in the PREVIOUS style's stride while
+  // everything around him (the road, the wall, the HUD) switched, which is
+  // the kind of bug that only shows up as "something looks a little off" on
+  // a live switch and is easy to miss because the game never stops running.
+  // Resetting up front, unconditionally, means a bad load produces the
+  // static-sprite or procedural fallback (already handled below) instead of
+  // silently inheriting the last style's frames.
+  walkFrames = idleFrames = weaponCells = null;
+  rawStrips.walk = rawStrips.idle = null;
+  const dir = STYLES[artStyle].dir;
+  const keys = Object.keys(IMG_FILES);
+  const imgs = await Promise.all(keys.map(k => loadImage(dir + IMG_FILES[k])));
+  if (myGen !== loadGen) return;          // a newer switch already started; discard
+  keys.forEach((k, i) => {
+    const img = imgs[i];
+    if (!img) { sprites[k] = null; return; }
+    // ui-plate and ui-btn are generated on their own flat dark centre, not on
+    // magenta (there is nowhere on a charred-oak plaque or a gunmetal bar for a
+    // key colour to hide), so running them through keyMagenta would be a no-op
+    // at best and at worst would eat real dark-slate pixels that happen to fall
+    // inside the tolerance. They go through raw, like bg/face/back. ui-hud and
+    // ui-tray are the same situation — opaque riveted iron/timber bands with
+    // nowhere for a key colour to hide, and they fill their frame edge to edge
+    // (see drawHUD/drawPanel), so there's no border to cut away either. This is
+    // true of BOTH art sets — bright's ui-plate/ui-hud/ui-tray are just as
+    // opaque, on their own flat cream/honey-wood centres, not magenta.
+    if (k === 'bg' || k === 'face' || k === 'back' || k === 'uiPlate' ||
+        k === 'uiHud' || k === 'uiTray') {
+      sprites[k] = img; return;
+    }
+    if (k === 'uiBtn') {
+      // keyAuto rather than a hardcoded keyNearWhite: grimdark's bar came off
+      // its generator with a white surround (see keyNearWhite's comment) but
+      // bright's came off magenta, like the rest of that set's UI sheets. Not
+      // trimmed — drawNineSlice's cap math assumes the canvas is the full
+      // source size, same as before this asset had two versions.
+      try { sprites[k] = keyAuto(img, 'all', 22); }
+      catch (e) { sprites[k] = img; artLimited = true; }   // file:// taints the canvas
+      return;
+    }
+    if (k === 'uiBar') {
+      // keyAuto again: grimdark's is a dark olive vignette (needs the border
+      // flood, tol 22 — see keyBackdrop's own comment for how that number was
+      // reached), bright's is on magenta. Trimmed afterward like the
+      // magenta-keyed sprites either way, since the housing doesn't fill its
+      // frame the way ui-hud/ui-tray do.
+      try { sprites[k] = trimAlpha(keyAuto(img, 'all', 22)); }
+      catch (e) { sprites[k] = null; artLimited = true; }
+      return;
+    }
+    if (k === 'uiWall') {
+      // Both sets land on keyBackdrop here — neither sky is magenta or
+      // near-white — so keyAuto is mostly future-proofing on this one asset,
+      // not a routing change. What DID need checking is the tolerance:
+      // bright's sky (113,204,244) and its stone (measured across many
+      // facets, roughly 75-230 per channel, closest ones around
+      // 159-183,184-196,196-204) are closer in hue to each other than
+      // grimdark's sky/stone pair was, so 22 wasn't safe to assume. Simulated
+      // offline (see NOTES.md): the sky clears completely by tol 14, and the
+      // flood doesn't touch a single stone facet even out to tol 80 — the
+      // apparent "leak" below the sky at every tolerance tested is real sky,
+      // visible in the gaps between merlons, not a breach. 22 carries over
+      // unchanged. NOT trimmed — the frame IS the tile (drawGate tiles it at
+      // gateH * source-aspect), so cropping it to the merlons' bounding box
+      // would throw off that math. 'top' only: see the comment on
+      // keyBackdrop for why the stone bottom border can't be allowed to seed
+      // — true on bright too, whose bottom edge is grass, not stone, which is
+      // exactly the same "touches the frame, isn't backdrop" trap.
+      try { sprites[k] = keyAuto(img, 'top', 22); }
+      catch (e) { sprites[k] = null; artLimited = true; }
+      return;
+    }
+    if (k === 'uiBanner' || k === 'uiCrest' || k === 'uiBadge') {
+      // Both sets ship these three on magenta, so keyAuto always lands on
+      // keyMagentaDespill here — routed through it anyway rather than called
+      // directly, so a future art pass that changes the surround doesn't
+      // silently mis-key without anyone touching this file. despilled, not
+      // just keyed: both are lossy WebP shot on magenta, and a plain
+      // keyMagenta leaves a violet fringe on the compressed edge pixels (see
+      // keyMagentaDespill above, first used for the weapon sheet).
+      try { sprites[k] = trimAlpha(keyAuto(img, 'all', 22)); }
+      catch (e) { sprites[k] = null; artLimited = true; }
+      return;
+    }
+    if (k === 'weapons') {                                // one sheet, five icons
+      try { weaponCells = sliceSheet(keyMagentaDespill(img), 3, 2, 5); }
+      catch (e) { weaponCells = null; artLimited = true; }
+      return;
+    }
+    if (k === 'walk' || k === 'idle') {          // strips: six poses, then five
+      // despilled, not just keyed, for the same reason the weapons are: this is
+      // drawn at roughly a third of its source height, and the half-magenta rim
+      // the key leaves behind gets averaged into the outline by the downscale.
+      // Cut but NOT trimmed — the two strips are trimmed together below.
+      try { rawStrips[k] = cutStrip(keyMagentaDespill(img), k === 'walk' ? WALK_N : IDLE_N); }
+      catch (e) { rawStrips[k] = null; artLimited = true; }
+      return;
+    }
+    try { sprites[k] = trimAlpha(keyMagenta(img)); }
+    catch (e) { sprites[k] = null; artLimited = true; }   // file:// taints the canvas
+  });
+  // One box across both strips, so walking and standing are the same man at the
+  // same size. Whichever strips survived get trimmed against each other; if only
+  // one did, it is trimmed alone and there is no second animation to mismatch.
+  const have = ['walk', 'idle'].filter(k => rawStrips[k]);
+  try {
+    const trimmed = trimTogether(have.map(k => rawStrips[k]));
+    have.forEach((k, i) => {
+      const fr = trimmed[i], want = k === 'walk' ? WALK_N : IDLE_N;
+      // a truncated or zero-size strip would divide by zero in drawSprite and
+      // paint NaN across the road; better to fall back to the static sprite
+      const ok = fr.length === want && fr[0].width > 0 && fr[0].height > 0;
+      if (k === 'walk') walkFrames = ok ? fr : null; else idleFrames = ok ? fr : null;
+    });
+  } catch (e) { walkFrames = idleFrames = null; artLimited = true; }
+  if (!sprites.bandit) sprites.bandit = fallbackBandit();
+  if (!sprites.hero) sprites.hero = fallbackHero();
+  if (!sprites.keep) sprites.keep = fallbackKeep();
+}
+// Persists the choice (LS_STYLE, same try/catch pattern as `save()` below),
+// then re-runs loadAssets for the new directory. No explicit redraw call: the
+// rAF loop (see the bottom of this file) is already running continuously by
+// the time a chip can be tapped — the switch lands on whichever frame
+// loadAssets happens to resolve on, same as any other async sprite load.
+function setStyle(name) {
+  if (!STYLES[name] || name === artStyle) return;
+  artStyle = name;
+  try { localStorage.setItem(LS_STYLE, artStyle); } catch (e) {}
+  loadAssets();
+}
+
+/* ============================== GAME STATE =============================== */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, CH = 0, DPR = 1;    // H = usable height, CH = full canvas height
+let hudH = 0, panelH = 0, gateH = 0, fieldTop = 0, btTop = 0, btBot = 0;
+let step = 0, cardW = 0, cardH = 0, rowStep = 0, cellH = 0, laneW = 0, bladeW = 0, bladeH = 0;
+let PW = 0, PX = 0;
+
+let state = 'title';
+let slots = [];                    // slots[r][i] = card | null
+let lanes = [];                    // lanes[l] = [{cell,hp,max,dmg,id}]
+let stock = [], blade = null;
+let waveIdx = 0, keepHP = START_HP, score = 0, best = 0, newBest = false;
+let chain = 0, kills = 0, leaked = 0, turn = 0, spawned = 0, redeals = 0, spawnAcc = 0;
+let craters = [];                  // damage banked in a lane that had no target
+let shake = 0, hpFlash = 0, overAt = 0, tutorial = 0;
+// When the pile was tapped, and how many cards the rummage went through. A tap on
+// the pile is the only action in the game with no board change to show for it —
+// the raiders step, but a one-cell step is easy to miss if you are looking at the
+// pyramid — so it needs feedback of its own. Reported from play: "it's very hard
+// to say whether I tapped on the pile or not."
+let pileFx = 0, pileBurn = 0;
+const dying = [], floaters = [], parts = [], shots = [], rings = [];
+let ui = {};
+
+try { best = parseInt(localStorage.getItem(LS_BEST) || '0', 10) || 0; } catch (e) { best = 0; }
+
+// The home-indicator strip, in CSS px. Reported from an iPhone 13: the bottom of
+// the screen was clipped. Two separate causes, and both are fixed in layout():
+//   1. CSS `height:100vh` on iOS Safari is the LARGE viewport — the height the page
+//      would have if the toolbar were hidden — while `window.innerHeight` is what
+//      you can actually see. The canvas element was therefore taller than the
+//      viewport, the backing store was sized from innerHeight, and the browser
+//      stretched one to the other: everything scaled up and the bottom row ran off
+//      under the toolbar. Sizing the element in px from innerHeight means the two
+//      can never disagree, whatever the toolbar is doing.
+//   2. `viewport-fit=cover` extends the viewport under the home indicator, so the
+//      last ~34px are real but not usable. The panel is PAINTED through that strip
+//      so the screen still reaches the bottom edge, but nothing is POSITIONED in
+//      it — H stops short, and the "cuts" and "they advance" captions sit above it.
+let safeB = 0;
+const insetProbe = document.getElementById('sab');
+function readInsetBottom() {
+  try {
+    if (!insetProbe || !insetProbe.getBoundingClientRect) return 0;
+    const h = insetProbe.getBoundingClientRect().height;
+    return (h > 0 && h < 80) ? h : 0;      // sanity bound: it is a notch, not a layout
+  } catch (e) { return 0; }
+}
+function layout() {
+  W = window.innerWidth;
+  const vh = window.innerHeight;
+  safeB = readInsetBottom();
+  H = vh - safeB; CH = vh;
+  DPR = Math.min(window.devicePixelRatio || 1, 3);
+  canvas.style.width = W + 'px'; canvas.style.height = vh + 'px';
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(vh * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  // Floor raised from 64 to 84 to seat the in-play style toggle (see
+  // styleToggle/drawHUD): it lives at x 8..72, y 38..82, clear of the fixed
+  // "‹ Arcade" chip (reserved to y 36) above it and the HP bar (starts x 104)
+  // beside it, but a 44px-tall hit rect needs 38+44+2 = 84px of hudH to sit in
+  // with 2px to spare on both edges. Below the old 64px floor there was only
+  // 28px between the chip and the band's own bottom edge — nowhere close.
+  // Measured against the smallest tested viewport (320x568) where H*0.085
+  // resolves to 48.28 and the floor is doing all the work: rowStep was
+  // already clamped to its own 26px floor at hudH=64, so the extra 20px comes
+  // straight out of slack that was never spent, and cellH stays comfortably
+  // positive (28.15 -> 25.29). Ceiling raised 84 -> 100 so the ratio still
+  // means something above the floor instead of every phone height landing on
+  // the same constant.
+  hudH = clamp(H * 0.085, 84, 100);
+  panelH = clamp(H * 0.170, 118, 160);
+  gateH = clamp(H * 0.055, 36, 54);
+  PW = Math.min(W, 460); PX = (W - PW) / 2;
+  laneW = PW / LANES;
+  step = (PW - 10) / (TOP_N + ROWS - 1);
+  // never below the 44px touch minimum — on a 320px screen the cards close up
+  // against each other rather than shrink
+  cardW = Math.max(44, Math.min(step - 2, 96));
+  cardH = cardW * 1.34;
+  // Solve for the battlefield rather than splitting the column by a fixed
+  // ratio: give the lanes 32px per cell if the screen can afford it and let the
+  // pyramid take the slack. Floor the row pitch at 26px so the rank in the
+  // corner of a covered card stays readable underneath the row in front.
+  const avail = H - hudH - panelH - gateH - 12;
+  const ideal = (avail - 10 - CELLS * 32 - cardH) / (ROWS - 1);
+  rowStep = clamp(ideal, 26, cardH * 0.60);
+  fieldTop = hudH + 6;
+  btTop = fieldTop + cardH + rowStep * (ROWS - 1) + 10;
+  btBot = H - panelH - gateH;
+  cellH = (btBot - btTop) / CELLS;
+  bladeH = Math.max(74, Math.min(panelH - 60, 110));
+  bladeW = bladeH / 1.34;
+}
+window.addEventListener('resize', layout);
+// Sliding the Safari toolbar in and out changes the visible height WITHOUT firing a
+// window resize on iOS, which would leave the canvas sized for the other state.
+if (window.visualViewport) window.visualViewport.addEventListener('resize', layout);
+
+function slotCX(r, i) { return PX + PW / 2 + (i - (rowN(r) - 1) / 2) * step; }
+function rowY(r) { return fieldTop + r * rowStep; }
+function cardX(r, i) { return slotCX(r, i) - cardW / 2; }
+function laneOf(r, i) {
+  return Math.max(0, Math.min(LANES - 1, Math.floor((slotCX(r, i) - PX) / laneW)));
+}
+function laneCX(l) { return PX + laneW * (l + 0.5); }
+function cellY(c) { return btTop + cellH * (c + 0.5); }
+// How tall a raider is drawn. This used to be capped at 0.86 of a road cell, which
+// kept every man inside his own cell and was far too small to see — 35 to 45px on a
+// phone, so a shoulder roll was a pixel. The cap was not arbitrary, though: at 0.86
+// a man's health bar clears the head of the man in the cell in front of him, and
+// that is the only reason it was safe to draw the bars inline with the sprites.
+// Raiders now overlap, which is what a road full of men should look like, so the
+// bars moved to a pass of their own and the cap could go up with them.
+// The cardH term is a backstop for wide desktop windows where the road band is tall
+// and the cards are not; on every phone the cell term binds.
+// 1.38 and not more: at 1.45 three men in consecutive cells stop being three men
+// and become a column of bodies, which costs exactly what the extra size was bought
+// for — you cannot read a pose you cannot see. 1.38 puts the man in front across
+// the boots and shins of the man behind him, and leaves every head clear.
+function raiderH(d) { return Math.min(cellH * 1.38, cardH * 1.15) * d; }
+// A lane's raiders, furthest from the gate first. One buffer, reused: this runs
+// three times a frame and the result is consumed before the next call. Sorting on
+// the logical cell rather than the drawn one is safe because a lane's raiders all
+// step at the same moment, so their order cannot invert mid-stride.
+const orderBuf = [];
+function drawOrder(list) {
+  orderBuf.length = 0;
+  for (const k of list) orderBuf.push(k);
+  orderBuf.sort((a, b) => a.cell - b.cell);
+  return orderBuf;
+}
+function cardAt(r, i) {
+  if (r < 0 || r >= ROWS || i < 0 || i >= rowN(r)) return null;
+  return slots[r][i];
+}
+function isExposed(r, i) {
+  if (r === ROWS - 1) return true;
+  return !cardAt(r + 1, i) && !cardAt(r + 1, i + 1);
+}
+function cardsLeft() {
+  let n = 0;
+  for (let r = 0; r < ROWS; r++) for (let i = 0; i < rowN(r); i++) if (slots[r][i]) n++;
+  return n;
+}
+function hasCut() {
+  if (!blade) return false;
+  for (let r = 0; r < ROWS; r++)
+    for (let i = 0; i < rowN(r); i++)
+      if (slots[r][i] && isExposed(r, i) && ranksMatch(blade.rank, slots[r][i].rank)) return true;
+  return false;
+}
+function frontOf(l) {                  // the raider nearest the gate in this lane
+  let f = null;
+  for (const k of lanes[l]) if (!f || k.cell > f.cell) f = k;
+  return f;
+}
+function aliveCount() { let n = 0; for (const l of lanes) n += l.length; return n; }
+// 0 = clear, 1 = at the gate. The lane tint and the threat pips both read this.
+function threat(l) {
+  const f = frontOf(l);
+  return f ? (f.cell + 1) / CELLS : 0;
+}
+
+/* ------------------------------ run + waves ------------------------------ */
+function dealBoard(w) {
+  slots = [];
+  for (let r = 0; r < ROWS; r++) {
+    const row = [];
+    for (let i = 0; i < rowN(r); i++) row.push(Math.random() < w.dens ? newCard(w.lo, w.hi) : null);
+    slots.push(row);
+  }
+  if (cardsLeft() < 12) dealBoard(w);       // pathological deal, redeal
+}
+function startRun() {
+  score = 0; keepHP = START_HP; waveIdx = 0; newBest = false; kills = 0; leaked = 0;
+  tutorial = 3;
+  startWave();
+}
+function startWave() {
+  const w = WAVES[waveIdx];
+  dealBoard(w);
+  stock = [];
+  for (let i = 0; i < w.stock; i++) stock.push(newCard(w.lo, w.hi));
+  blade = newCard(w.lo, w.hi);
+  lanes = []; craters = [];
+  for (let l = 0; l < LANES; l++) { lanes.push([]); craters.push(0); }
+  chain = 0; turn = 0; spawned = 0; redeals = 0; spawnAcc = 0;
+  dying.length = floaters.length = parts.length = shots.length = rings.length = 0;
+  pileFx = 0; pileBurn = 0;
+  overAt = 0;
+  spawnRaider();                            // one already on the road...
+  topUpRoad();                              // ...and the floor holds from turn one too
+  state = 'play';
+}
+function now() { return performance.now(); }
+
+/* -------------------------------- actions -------------------------------- */
+function cut(r, i) {
+  const t = now();
+  const c = slots[r][i];
+  const l = laneOf(r, i);
+  slots[r][i] = null;
+  chain++;
+  const gained = chainScore(chain);
+  score += gained;
+  const x = cardX(r, i), y = rowY(r);
+  dying.push({ x, y, rank: c.rank, suit: c.suit, t0: t, col: LANE_COL[l] });
+  spawnSparks(x + cardW / 2, y + cardH / 2, t, '#ffd75e');
+  blade = { rank: c.rank, suit: c.suit, id: c.id };    // the cut card becomes your pick
+  if (tutorial > 0) tutorial--;
+  fire(l, c.rank + CHAIN_DMG * (chain - 1), slotCX(r, i), y + cardH * 0.5, t, gained);
+  if (score > best) { best = score; newBest = true; save(); }
+  if (cardsLeft() === 0) {                  // out of ammunition — fresh pyramid
+    dealBoard(WAVES[waveIdx]); redeals++;
+    floaters.push({ x: W / 2, y: btTop - 14, txt: 'RESUPPLY · they advance', t0: t,
+                    size: 22, color: '#9fc6ff' });
+    // A resupply is the one cut that costs ground, and it has to be. Cutting is
+    // free now, so a fresh pyramid handed over for nothing is an infinite stall:
+    // clear the board, take a new one, keep chaining, and the road never moves.
+    // Measured with the exploit open, a bot held a single wave for 900+ taps and
+    // banked unbounded score. Charging the re-lay a turn caps the stall at one
+    // pyramid, which is the same thing a long chain already costs you.
+    advanceTurn(t);
+    return;
+  }
+  // the wave used to be declared over inside advanceTurn, which was reachable from
+  // here; now that a cut does not advance, the last raider can die on a shot and
+  // has to be noticed on this path instead
+  if (spawned >= WAVES[waveIdx].roster && aliveCount() === 0) winWave(t);
+}
+// A shot lands on whoever is furthest down that lane. Overkill is thrown away.
+// A shot into an EMPTY lane craters the road instead: half of it is banked and
+// the next raider to walk into that lane eats it. So a badly aimed chain is
+// still a real loss — half your shell and all of your tempo — without being the
+// dead, pointless turn that "wasted" made it.
+function fire(l, dmg, sx, sy, t, gained) {
+  const target = frontOf(l);
+  // his DRAWN position, not his logical cell: fire mid-stride and a tracer aimed
+  // at the cell he is walking to visibly misses the man it kills
+  const ty = target ? cellY(visCell(target, t)) : btTop + cellH * 0.5;
+  shots.push({ x0: sx, y0: sy, x1: laneCX(l), y1: ty, t0: t, col: LANE_COL[l], hit: !!target });
+  rings.push({ x: sx, y: sy, t0: t, life: 300, r0: 3, r1: cardW * 0.55, col: LANE_COL[l] });
+  rings.push({ x: laneCX(l), y: ty, t0: t + 190, life: 340,
+               r0: 4, r1: laneW * 0.44, col: target ? '#fff0c0' : LANE_COL[l] });
+  if (!target) {
+    craters[l] += Math.floor(dmg / 2);
+    // short label on purpose: two of these in adjacent lanes used to collide, and
+    // the road already carries a "◈n" marker where the shell went in
+    floaters.push({ x: laneCX(l), y: btTop + cellH * 0.5, txt: '◈ +' + Math.floor(dmg / 2),
+                    t0: t, size: 21, color: '#ffb0a6' });
+    return;
+  }
+  target.hp -= dmg;
+  target.flash = t;
+  floaters.push({ x: laneCX(l), y: ty - 12, txt: '-' + dmg, t0: t,
+                  size: chain > 1 ? 25 : 20, color: chain > 1 ? '#ffdd6b' : '#ffffff' });
+  if (target.hp <= 0) {
+    lanes[l].splice(lanes[l].indexOf(target), 1);
+    kills++; score += 120;
+    dying.push({ x: laneCX(l) - cardW / 2, y: ty - cardH * 0.4,
+                 rank: 0, suit: 0, t0: t, fell: true });
+    spawnSparks(laneCX(l), ty, t, '#9fe0b4');
+    topUpRoad();
+  }
+}
+// The floor has to be enforced HERE as well as on an advance, because kills now
+// land BETWEEN advances. A chain runs on a frozen road — nothing walks, nothing
+// arrives, from the first link to the last — and chains average five or six links
+// once equal ranks are in, which is more than enough to clear a road of two or
+// three. Enforcing the floor only in advanceTurn left the road empty on 25% of
+// turns, once for 14 turns running, and sent the rest of every long chain into
+// craters. Topping up on the kill itself is also what keeps a chain worth
+// chaining: the reinforcements walk up into it while you are still firing.
+function topUpRoad() {
+  const w = WAVES[waveIdx];
+  while (aliveCount() < w.floor && spawned < w.roster) { spawnAcc -= 1; spawnRaider(); }
+}
+// THE DRAW IS THE CLOCK. Firing is free; reaching for the pile is what walks the
+// road forward. One tap on the pile = one step, always.
+//
+// The catch, and the reason this function rummages instead of just popping: under
+// strict ±1 a single blind pull is a legal cut only ~37% of the time, so chains
+// run about 1.1 links and the player draws ~2.7 times per shot actually fired.
+// That is 2.7 enemy steps per shot against 1.0 under the old clock, and it is why
+// every wave tuning swept — 45 of them, from a third of the arrival rate up to
+// double it — topped out at 11% wins. Worse, it is punishment with no counterplay:
+// a pick you cannot fire is a free step for the raiders and there is nothing you
+// could have done differently.
+//
+// So a draw pulls until it finds a pick you can actually fire. The cost of bad
+// luck is AMMUNITION, not ground — the pile is the resource that absorbs it, and
+// the contract with the player becomes flat and legible: one step per shot. Strict
+// ±1 is untouched; it is the *price* of a dead pick that moved, not the rule.
+function drawFromStock() {
+  const t = now();
+  const w = WAVES[waveIdx];
+  chain = 0;
+  if (tutorial > 0) tutorial--;
+  let burned = 0, regrouped = false;
+  // The cap is a safety net, not a mechanic: if the exposed board is all one rank
+  // and neither neighbour is inside the wave's band, no pick can cut and the loop
+  // would spin. Take whatever is on top in that case and let the turn pass.
+  const cap = w.stock + w.reload;
+  for (;;) {
+    if (!stock.length) {                    // never a dead end: the pile comes back
+      for (let i = 0; i < w.reload; i++) stock.push(newCard(w.lo, w.hi));
+      regrouped = true;
+    }
+    blade = stock.pop();
+    burned++;
+    if (hasCut() || burned >= cap) break;
+  }
+  if (regrouped)
+    floaters.push({ x: W / 2, y: btBot + 18, txt: 'REGROUP', t0: t, size: 21, color: '#ffb0a6' });
+  // Only worth saying when the search actually cost something. The road stepping
+  // forward is its own feedback and does not need a caption on every single tap.
+  if (burned > 1)
+    floaters.push({ x: W / 2, y: btBot + 40, txt: '-' + burned + ' from the pile', t0: t,
+                    size: 17, color: '#ffb0a6' });
+  pileFx = t; pileBurn = burned;
+  if (ui.stock) {                           // a ring off the pile, over the panel
+    const sx = ui.stock.x + ui.stock.w / 2, sy = ui.stock.y + ui.stock.h / 2;
+    rings.push({ x: sx, y: sy, t0: t, life: 320, r0: 4, r1: ui.stock.w * 0.60, col: '#a8c8ff' });
+  }
+  advanceTurn(t);
+}
+function spawnRaider() {
+  const w = WAVES[waveIdx];
+  if (spawned >= w.roster) return;
+  // weight arrivals toward the emptiest lane so no lane is ever safe for long
+  let bestL = 0, bestT = 9;
+  for (let l = 0; l < LANES; l++) {
+    const s = threat(l) + lanes[l].length * 0.35 + Math.random() * 0.5;
+    if (s < bestT) { bestT = s; bestL = l; }
+  }
+  // He walks ONTO the road out of the fog rather than appearing on it: stepFrom
+  // is off the top edge, so the first thing he does is the same step everyone
+  // else is doing. The fog band at btTop has always been there claiming raiders
+  // "walk out of something" — until now they blinked in through it.
+  // `foot` splits the roster into left-footers and right-footers so the road is
+  // not three men marching in perfect lockstep, and `phase` does the same for the
+  // breathing — a prime-ish stride through the cycle so consecutive arrivals land
+  // nowhere near each other in it.
+  const k = { cell: 0, hp: w.hp, max: w.hp, dmg: w.dmg, id: nextId++, flash: 0,
+              stepFrom: -1, stepT: now(), steps: 0, foot: (nextId % 2) * WALK_HALF,
+              phase: (nextId * 911) % (IDLE_N * IDLE_MS) };
+  lanes[bestL].push(k);
+  spawned++;
+  if (craters[bestL] > 0) {                 // he walks straight into your shell hole
+    const t = now();
+    k.hp -= craters[bestL]; k.flash = t;
+    floaters.push({ x: laneCX(bestL), y: cellY(0) - 12, txt: '-' + craters[bestL], t0: t,
+                    size: 22, color: '#ffdd6b' });
+    craters[bestL] = 0;
+    if (k.hp <= 0) {
+      lanes[bestL].splice(lanes[bestL].indexOf(k), 1);
+      kills++; score += 120;
+      spawnSparks(laneCX(bestL), cellY(0), t, '#9fe0b4');
+    }
+  }
+}
+// One turn = one tap. Everybody walks one cell, then the next arrival appears.
+function advanceTurn(t) {
+  const w = WAVES[waveIdx];
+  turn++;
+  for (let l = 0; l < LANES; l++) {
+    for (let n = lanes[l].length - 1; n >= 0; n--) {
+      const k = lanes[l][n];
+      beginStep(k, t);
+      if (k.cell >= CELLS) {                // through the gate
+        lanes[l].splice(n, 1);
+        keepHP -= k.dmg; leaked++; shake = 1; hpFlash = 1;
+        floaters.push({ x: laneCX(l), y: btBot - 6, txt: '-' + k.dmg, t0: t,
+                        size: 28, color: '#ff7a6b' });
+      }
+    }
+  }
+  if (keepHP <= 0) { keepHP = 0; state = 'lost'; overAt = t + 900; return; }
+  spawnAcc += w.rate;
+  while (spawnAcc >= 1) { spawnAcc -= 1; spawnRaider(); }
+  // ...and then top the road back up to the floor, so killing the last raider
+  // never buys you a turn with nothing to shoot at. The accumulator is debited
+  // for anyone pulled forward this way, which is what keeps the wave's total
+  // arrival count honest rather than letting the floor quietly inflate it.
+  topUpRoad();
+  if (spawned >= w.roster && aliveCount() === 0) winWave(t);
+}
+function winWave(t) {
+  const bonus = 300 + keepHP * 3 + stock.length * 10;
+  score += bonus;
+  if (score > best) { best = score; newBest = true; save(); }
+  if (waveIdx >= WAVES.length - 1) { state = 'won'; overAt = t + 500; }
+  else { state = 'cleared'; overAt = t + 500; }
+}
+function save() { try { localStorage.setItem(LS_BEST, String(best)); } catch (e) {} }
+function spawnSparks(cx, cy, t, color) {
+  for (let i = 0; i < 11; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 0.08 + Math.random() * 0.2;
+    parts.push({ x: cx, y: cy, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 0.08,
+                 t0: t, life: 300 + Math.random() * 240, s: 2 + Math.random() * 4,
+                 color: Math.random() < 0.5 ? color : '#fff2c4' });
+  }
+}
+
+/* -------------------------------- pointer -------------------------------- */
+function inRect(x, y, r) { return r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const x = e.clientX, y = e.clientY, t = now();
+  if (state === 'title') {
+    if (inRect(x, y, ui.play)) startRun();
+    else if (inRect(x, y, ui.styleGrim)) setStyle('grim');
+    else if (inRect(x, y, ui.styleBright)) setStyle('bright');
+    return;
+  }
+  if (state === 'won' || state === 'lost') {
+    if (t > overAt && inRect(x, y, ui.restart)) startRun();
+    return;
+  }
+  if (state === 'cleared') {
+    if (t > overAt && inRect(x, y, ui.next)) { waveIdx++; startWave(); }
+    return;
+  }
+  if (state !== 'play') return;
+  // Toggle first, same priority as the pile tap below: it lives in the HUD
+  // band, well clear of the board's own hit-tests (fixed y 38..82, board
+  // rects all start at fieldTop = hudH + 6), but checking it first means a
+  // future HUD addition that grows downward can't silently steal its tap.
+  if (inRect(x, y, ui.styleToggle)) { setStyle(artStyle === 'grim' ? 'bright' : 'grim'); return; }
+  if (inRect(x, y, ui.stock)) { drawFromStock(); return; }
+  for (let r = ROWS - 1; r >= 0; r--)
+    for (let i = 0; i < rowN(r); i++) {
+      const c = slots[r][i];
+      if (!c) continue;
+      const cx0 = cardX(r, i), cy0 = rowY(r);
+      if (x < cx0 || x > cx0 + cardW || y < cy0 || y > cy0 + cardH) continue;
+      if (!isExposed(r, i)) {
+        c.shake = 1;
+        floaters.push({ x: cx0 + cardW / 2, y: cy0, txt: 'buried', t0: t, size: 17, color: '#ffb0a6' });
+        return;
+      }
+      if (ranksMatch(blade.rank, c.rank)) { cut(r, i); return; }
+      c.shake = 1;
+      floaters.push({ x: cx0 + cardW / 2, y: cy0, txt: 'no reach', t0: t, size: 17, color: '#ffb0a6' });
+      return;
+    }
+});
+
+/* ================================ RENDER ================================= */
+function txt(s, x, y, size, color, align, weight) {
+  ctx.font = (weight || 800) + ' ' + size + 'px ' + FONT;
+  ctx.fillStyle = color;
+  ctx.textAlign = align || 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText(s, x, y);
+}
+// ctx.letterSpacing is too new to lean on, so the small caps labels are tracked
+// out by hand — it is what makes them read as labels rather than as more text.
+function txtSp(s, x, y, size, color, sp, weight) {
+  ctx.font = (weight || 800) + ' ' + size + 'px ' + FONT;
+  ctx.fillStyle = color;
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  const ch = String(s).split('');
+  let total = -sp;
+  for (const c of ch) total += ctx.measureText(c).width + sp;
+  let cx = x - total / 2;
+  for (const c of ch) { ctx.fillText(c, cx, y); cx += ctx.measureText(c).width + sp; }
+}
+// builds an elliptical path with arc under a scale — ctx.ellipse() is missing on
+// older Safari, and a shadow drawn with a rectangle reads as a box, not a body
+function oval(cx, cy, rx, ry) {
+  ctx.save();
+  ctx.translate(cx, cy); ctx.scale(1, ry / rx);
+  ctx.beginPath(); ctx.arc(0, 0, rx, 0, Math.PI * 2);
+  ctx.restore();
+}
+function drawCover(img, x, y, w, h) {
+  const s = Math.max(w / img.width, h / img.height);
+  const dw = img.width * s, dh = img.height * s;
+  ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+}
+function drawSprite(sp, cx, cy, h) {
+  if (!sp) return;
+  const w = sp.width / sp.height * h;
+  ctx.drawImage(sp, cx - w / 2, cy - h, w, h);
+}
+// Nine-slice: the four corners are drawn at fixed size (dst), the four edges
+// stretch along one axis, the centre stretches along both. `src` is the frame
+// thickness in SOURCE px; `dst` is what that frame should measure once drawn —
+// callers shrink it for a small box (see plate()) or derive it from a height
+// ratio (see button()). Passing t=b=0 in both degenerates every row but the
+// middle one to zero height, which turns this into a horizontal three-slice
+// (left cap / stretched middle / right cap) — that's ui-btn's whole use of it,
+// since only its LEFT-RIGHT border needs protecting from a horizontal stretch.
+// One function covers both because a nine-slice IS a three-slice with the top
+// and bottom insets set to zero, not a different algorithm.
+function drawNineSlice(img, dx, dy, dw, dh, src, dst) {
+  let dl = dst.l, dr = dst.r, dt = dst.t, db = dst.b;
+  // A destination smaller than the two caps combined would ask for a
+  // negative-width middle slice; shrink the caps to fit instead of drawing it.
+  if (dl + dr > dw) { const s = dw / (dl + dr); dl *= s; dr *= s; }
+  if (dt + db > dh) { const s = dh / (dt + db); dt *= s; db *= s; }
+  const sx = [0, src.l, img.width - src.r, img.width];
+  const sy = [0, src.t, img.height - src.b, img.height];
+  const ddx = [dx, dx + dl, dx + dw - dr, dx + dw];
+  const ddy = [dy, dy + dt, dy + dh - db, dy + dh];
+  for (let row = 0; row < 3; row++) {
+    const sh = sy[row + 1] - sy[row], dh0 = ddy[row + 1] - ddy[row];
+    if (sh <= 0 || dh0 <= 0) continue;
+    for (let col = 0; col < 3; col++) {
+      const sw = sx[col + 1] - sx[col], dw0 = ddx[col + 1] - ddx[col];
+      if (sw <= 0 || dw0 <= 0) continue;
+      ctx.drawImage(img, sx[col], sy[row], sw, sh, ddx[col], ddy[row], dw0, dh0);
+    }
+  }
+}
+// Measured on the 512x382 plaque: the iron/oak frame is ~78px thick left and
+// right, ~68px top and bottom. Drawn at source size that looks right; shrunk
+// into any box this game actually uses, the same 78/68px eats most of the
+// panel, so every plate() call scales this DOWN before handing it to the
+// nine-slice (see CORNER_SCALE there).
+const UI_PLATE_SRC = { l: 78, r: 78, t: 68, b: 68 };
+// Measured on the 512x217 bar: the bronze end caps (rivet included) are ~90px
+// of the width. No top/bottom inset — the source is 2.36:1 and buttons are
+// drawn as wide as 3.66:1, so only the LEFT-RIGHT border needs protecting;
+// stretching the full height is fine because nothing in this game draws a
+// button taller than the source.
+const UI_BTN_SRC = { l: 90, r: 90, t: 0, b: 0 };
+// Measured on the health-bar housing AFTER keyBackdrop + trimAlpha crop it to
+// the pill's own bounding box (452x80 on this build, found by simulating the
+// flood offline rather than trusting the source sheet's raw 512x217 — see
+// the keyBackdrop call site). The bronze end-cap + rivet is the outer 38px
+// on each side, found by walking outward from the housing's vertical centre
+// until a channel cleared 85 (the bright steel rim) — and that pixel also
+// happens to be exactly where the trough's dark interior starts, so ONE
+// constant both nine-slices the housing art and insets the coloured fill
+// drawn inside it; see drawHUD. Vertically the trough sits 17.5% in from the
+// housing's own top and bottom, found the same way (walking outward from the
+// trough's centre pixel); nothing here nine-slices the vertical axis, so
+// that number is applied as a plain fraction of the drawn bar height instead
+// of a second SRC constant.
+const UI_BAR_SRC = { l: 38, r: 38, t: 0, b: 0 };
+const UI_BAR_TROUGH_V = 0.175;
+const TINTS = new WeakMap();
+// A tinted silhouette of a keyed sprite: draw the sprite, then flood a colour
+// through its own alpha. Cached per sprite AND colour — this is called for every
+// raider on every frame, and uncached it is a canvas allocation each time.
+function tinted(sp, color) {
+  let byCol = TINTS.get(sp);
+  if (!byCol) { byCol = new Map(); TINTS.set(sp, byCol); }
+  let t = byCol.get(color);
+  if (t) return t;
+  t = document.createElement('canvas');
+  t.width = sp.width; t.height = sp.height;
+  const cx = t.getContext('2d');
+  cx.drawImage(sp, 0, 0);
+  cx.globalCompositeOperation = 'source-in';
+  cx.fillStyle = color;
+  cx.fillRect(0, 0, t.width, t.height);
+  byCol.set(color, t);
+  return t;
+}
+const GLOWS = new WeakMap();
+// The same silhouette blurred out into a padded canvas. Baked once instead of
+// reaching for ctx.shadowBlur at draw time: shadowBlur is the most expensive
+// thing in this renderer and there can be half a dozen raiders on screen.
+function glowed(sp, color) {
+  let byCol = GLOWS.get(sp);
+  if (!byCol) { byCol = new Map(); GLOWS.set(sp, byCol); }
+  let g = byCol.get(color);
+  if (g) return g;
+  const pad = Math.max(4, Math.round(sp.height * 0.20));
+  g = document.createElement('canvas');
+  g.width = sp.width + pad * 2; g.height = sp.height + pad * 2;
+  g.pad = pad;
+  const cx = g.getContext('2d');
+  cx.shadowColor = color; cx.shadowBlur = pad * 0.85;
+  const sil = tinted(sp, color);
+  // twice, not three times: at three passes the halo stopped reading as light and
+  // started reading as a selection outline around the sprite
+  for (let i = 0; i < 2; i++) cx.drawImage(sil, pad, pad);
+  byCol.set(color, g);
+  return g;
+}
+// Draw a padded glow canvas so its INNER region lands exactly where drawSprite
+// would have put the sprite itself.
+function drawGlow(g, sp, cx, cy, h) {
+  const sc = h / sp.height, p = g.pad * sc;
+  ctx.drawImage(g, cx - sp.width * sc / 2 - p, cy - h - p, g.width * sc, g.height * sc);
+}
+function drawCardShell(x, y, w, h) {
+  if (sprites.face) ctx.drawImage(sprites.face, x, y, w, h);
+  else {
+    ctx.fillStyle = '#f3e9d2';
+    roundRect(ctx, x, y, w, h, w * 0.09); ctx.fill();
+    ctx.strokeStyle = '#c8a24a'; ctx.lineWidth = 2;
+    roundRect(ctx, x + 2, y + 2, w - 4, h - 4, w * 0.08); ctx.stroke();
+  }
+}
+// rank and suit on ONE line: stacking them ate the middle of the card, which is
+// where the weapon goes. Matching is by rank only, so the suit is decoration.
+function drawRankPip(x, y, w, rank, suit) {
+  const s = w * 0.30;
+  txt(RANK_TXT[rank], x + w * 0.16, y + w * 0.30, s, '#1d1408', 'center');
+  txt(SUITS[suit], x + w * 0.16 + s * 0.62, y + w * 0.30, s * 0.56,
+      SUIT_RED[suit] ? '#b32d1f' : '#22303c', 'center');
+}
+
+/* ------------------------------- ordnance -------------------------------
+   The cards are the guns on the wall, so each one shows the piece it fires.
+   The tier is the RANK, which is also the damage, so how heavy the weapon looks
+   is a direct read of how hard the shot lands. The projectile is drawn in the
+   card's LANE colour and everything else in ink, so the thing that actually
+   flies is the thing that tells you where it flies to.                      */
+// Tier is the rank's position WITHIN THE WAVE'S BAND, not its absolute value.
+// Tied to absolute rank, a wave's four ranks only ever produced two different
+// weapons and the board looked like one repeated glyph; this way all four are on
+// screen at once and the piece reads as "how heavy is this shot, here, now" —
+// which is the only comparison the player is actually making. The last wave
+// shifts the whole set up one, so the ordnance escalates with the waves too.
+function weaponTier(rank) {
+  const w = WAVES[waveIdx];
+  return Math.max(0, Math.min(4, rank - w.lo + (waveIdx >= WAVES.length - 1 ? 1 : 0)));
+}
+const INK = '#2c2114', INK_SOFT = 'rgba(44,33,20,0.55)', BRASS = '#e0a63c';
+// one arrow in a unit box, pointing down; u() maps unit space to the card
+function unitArrow(u, cx, top, bot, wdt, head) {
+  ctx.lineWidth = u(wdt); ctx.lineCap = 'butt';
+  ctx.beginPath();
+  ctx.moveTo(u(cx), u(top)); ctx.lineTo(u(cx), u(bot - head * 0.6)); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(u(cx - head * 0.55), u(bot - head));
+  ctx.lineTo(u(cx + head * 0.55), u(bot - head));
+  ctx.lineTo(u(cx), u(bot));
+  ctx.closePath(); ctx.fill();
+}
+function drawWeapon(bx, by, bw, bh, rank, shot, dim) {
+  const tier = weaponTier(rank);
+  const cell = weaponCells && weaponCells[tier];
+  if (cell) {                              // generated art, fitted to the box
+    const k = Math.min(bw / cell.width, bh / cell.height);
+    const w = cell.width * k, h = cell.height * k;
+    ctx.save();
+    ctx.globalAlpha = dim ? 0.30 : 1;
+    ctx.drawImage(cell, bx + (bw - w) / 2, by + (bh - h) / 2, w, h);
+    ctx.restore();
+    return;
+  }
+  drawWeaponProc(bx, by, bw, bh, tier, shot, dim);
+}
+// Procedural stand-ins, used when the sheet can't be keyed — which is exactly the
+// file:// tainted-canvas path the other four sprites already fall back through.
+// These carry the lane colour in the projectile; the generated art can't, so on
+// the sprite path the lane is left to the muzzle band, border and glow.
+function drawWeaponProc(bx, by, bw, bh, tier, shot, dim) {
+  const s = Math.min(bw, bh * 1.15);
+  const u = v => v * s;                    // unit box is s wide, origin at 0,0
+  ctx.save();
+  ctx.translate(bx + bw / 2 - s / 2, by + bh / 2 - s / 2);
+  ctx.globalAlpha = dim ? 0.28 : 1;
+  ctx.lineJoin = 'round';
+  if (tier === 0) {                        // a single arrow
+    ctx.strokeStyle = INK; ctx.fillStyle = shot;
+    unitArrow(u, 0.5, 0.14, 0.90, 0.075, 0.26);
+    ctx.strokeStyle = INK_SOFT; ctx.lineWidth = u(0.055);   // fletching
+    ctx.beginPath();
+    ctx.moveTo(u(0.31), u(0.10)); ctx.lineTo(u(0.5), u(0.28));
+    ctx.lineTo(u(0.69), u(0.10)); ctx.stroke();
+  } else if (tier === 1) {                 // crossbow volley: a deep prod, two bolts
+    ctx.strokeStyle = INK; ctx.lineWidth = u(0.075); ctx.lineCap = 'round';
+    ctx.beginPath();                       // the prod bows hard toward the target,
+    ctx.moveTo(u(0.04), u(0.04));          // or at this size it just reads as a bar
+    ctx.quadraticCurveTo(u(0.5), u(0.60), u(0.96), u(0.04));
+    ctx.stroke();
+    ctx.lineWidth = u(0.035);              // string, straight across the tips
+    ctx.beginPath(); ctx.moveTo(u(0.04), u(0.04)); ctx.lineTo(u(0.96), u(0.04)); ctx.stroke();
+    ctx.strokeStyle = INK; ctx.fillStyle = shot;
+    unitArrow(u, 0.30, 0.30, 0.98, 0.075, 0.24);
+    unitArrow(u, 0.70, 0.30, 0.98, 0.075, 0.24);
+  } else if (tier === 2) {                 // ballista: braced frame, one heavy bolt
+    ctx.strokeStyle = INK; ctx.lineWidth = u(0.09); ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(u(0.06), u(0.30)); ctx.lineTo(u(0.24), u(0.06));
+    ctx.lineTo(u(0.76), u(0.06)); ctx.lineTo(u(0.94), u(0.30));
+    ctx.stroke();
+    ctx.strokeStyle = INK; ctx.fillStyle = shot;
+    unitArrow(u, 0.5, 0.10, 1.00, 0.155, 0.40);
+  } else if (tier === 3) {                 // catapult: arm, frame, and the stone
+    ctx.strokeStyle = INK; ctx.lineWidth = u(0.085); ctx.lineCap = 'round';
+    ctx.beginPath();                       // A-frame
+    ctx.moveTo(u(0.10), u(0.94)); ctx.lineTo(u(0.46), u(0.34));
+    ctx.lineTo(u(0.82), u(0.94)); ctx.stroke();
+    ctx.beginPath();                       // throwing arm, cocked back
+    ctx.moveTo(u(0.46), u(0.34)); ctx.lineTo(u(0.90), u(0.60)); ctx.stroke();
+    ctx.lineWidth = u(0.07);
+    ctx.beginPath(); ctx.moveTo(u(0.16), u(0.80)); ctx.lineTo(u(0.76), u(0.80)); ctx.stroke();
+    ctx.fillStyle = shot;                  // the stone, already away
+    ctx.beginPath(); ctx.arc(u(0.44), u(0.13), u(0.155), 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = INK_SOFT; ctx.lineWidth = u(0.05);
+    ctx.beginPath(); ctx.arc(u(0.44), u(0.13), u(0.155), 0, Math.PI * 2); ctx.stroke();
+  } else {                                 // cannon: tapered barrel, trunnions, ball
+    ctx.fillStyle = INK;                   // tapered, not a slab — a filled
+    ctx.beginPath();                       // rectangle read as a blob at 34px
+    ctx.moveTo(u(0.40), u(0.04)); ctx.lineTo(u(0.60), u(0.04));
+    ctx.lineTo(u(0.69), u(0.62)); ctx.lineTo(u(0.31), u(0.62));
+    ctx.closePath(); ctx.fill();
+    roundRect(ctx, u(0.26), u(0.60), u(0.48), u(0.13), u(0.05)); ctx.fill();
+    ctx.beginPath(); ctx.arc(u(0.19), u(0.46), u(0.105), 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(u(0.81), u(0.46), u(0.105), 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)';   // a highlight down the bore
+    ctx.lineWidth = u(0.045);
+    ctx.beginPath(); ctx.moveTo(u(0.45), u(0.10)); ctx.lineTo(u(0.42), u(0.56)); ctx.stroke();
+    ctx.fillStyle = shot;                  // muzzle flash and the ball leaving it
+    ctx.beginPath();
+    ctx.moveTo(u(0.24), u(0.74)); ctx.lineTo(u(0.76), u(0.74));
+    ctx.lineTo(u(0.50), u(0.99)); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.arc(u(0.50), u(0.90), u(0.135), 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+// The lane bands run the WHOLE column, through the pyramid and the battlefield,
+// so which lane a card fires into is something you read rather than compute.
+// Each lane carries its OWN colour the full height of the column. Before this
+// the bands were a 3%-white stripe and the lane a card fires into was something
+// you worked out from a 4px marker; now it is something you see. The road half
+// of the wash is painted in drawBattlefield, AFTER the road surface — painted
+// here it just gets swallowed by the ground gradient.
+function drawLaneBands(now) {
+  const top = hudH;
+  for (let l = 0; l < LANES; l++) {
+    const x = PX + laneW * l, c = LANE_RGB[l];
+    const g = ctx.createLinearGradient(0, top, 0, btTop);
+    g.addColorStop(0, rgba(c, 0.040));
+    g.addColorStop(1, rgba(c, 0.125));
+    ctx.fillStyle = g;
+    ctx.fillRect(x, top, laneW, btTop - top);
+  }
+  for (let l = 0; l <= LANES; l++) {     // rails
+    const g = ctx.createLinearGradient(0, top, 0, btTop);
+    g.addColorStop(0, 'rgba(255,255,255,0.025)');
+    g.addColorStop(1, 'rgba(255,255,255,0.09)');
+    ctx.fillStyle = g;
+    ctx.fillRect(Math.round(PX + laneW * l), top, 1, btTop - top);
+  }
+}
+
+function drawBoard(now) {
+  for (let r = 0; r < ROWS; r++) {
+    for (let i = 0; i < rowN(r); i++) {
+      if (slots[r][i]) continue;         // a spent slot: the outline stays so the
+      const x = cardX(r, i), y = rowY(r); // pyramid keeps its silhouette
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      roundRect(ctx, x, y, cardW, cardH, cardW * 0.09); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.055)'; ctx.lineWidth = 1;
+      ctx.setLineDash([4, 5]);
+      roundRect(ctx, x + 0.5, y + 0.5, cardW - 1, cardH - 1, cardW * 0.09); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    for (let i = 0; i < rowN(r); i++) {
+      const c = slots[r][i];
+      if (!c) continue;
+      const exp = isExposed(r, i);
+      const playable = exp && blade && ranksMatch(blade.rank, c.rank);
+      const l = laneOf(r, i), col = LANE_COL[l], rgb = LANE_RGB[l];
+      let x = cardX(r, i);
+      const y = rowY(r);
+      if (c.shake > 0) x += Math.sin(now / 26) * c.shake * 6;
+      ctx.save();
+      // A playable card glows in ITS OWN lane colour rather than a generic green,
+      // so one look at the board tells you not just what you can take but where
+      // each of those shots would land.
+      if (playable) { ctx.shadowColor = rgba(rgb, 0.95); ctx.shadowBlur = 15 + Math.sin(now / 240) * 6; }
+      else { ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 9; }
+      drawCardShell(x, y, cardW, cardH);
+      ctx.restore();
+      const sh = ctx.createLinearGradient(0, y, 0, y + cardH);   // paper relief
+      sh.addColorStop(0, 'rgba(255,255,255,0.15)');
+      sh.addColorStop(0.42, 'rgba(255,255,255,0)');
+      sh.addColorStop(1, 'rgba(0,0,0,0.20)');
+      ctx.fillStyle = sh;
+      roundRect(ctx, x, y, cardW, cardH, cardW * 0.09); ctx.fill();
+      if (!exp) {                        // buried, not blacked out: 0.55 here read
+        ctx.fillStyle = 'rgba(9,11,19,0.44)';   // as a row of dead slabs on screen
+        roundRect(ctx, x, y, cardW, cardH, cardW * 0.09); ctx.fill();
+      }
+      drawRankPip(x, y, cardW, c.rank, c.suit);
+      drawWeapon(x + cardW * 0.10, y + cardH * 0.31, cardW * 0.80, cardH * 0.53,
+                 c.rank, col, !exp);
+      // the muzzle: the band, and the chevron on it, are the lane it fires into
+      const mh = Math.max(6, cardW * 0.115), my = y + cardH - mh - 4;
+      ctx.globalAlpha = exp ? 1 : 0.5;
+      ctx.fillStyle = col;
+      roundRect(ctx, x + cardW * 0.09, my, cardW * 0.82, mh, mh * 0.45); ctx.fill();
+      ctx.strokeStyle = 'rgba(10,14,26,0.72)'; ctx.lineWidth = 1.8;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x + cardW / 2 - mh * 0.42, my + mh * 0.30);
+      ctx.lineTo(x + cardW / 2, my + mh * 0.72);
+      ctx.lineTo(x + cardW / 2 + mh * 0.42, my + mh * 0.30);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      if (playable) {
+        ctx.strokeStyle = col; ctx.lineWidth = 3;
+        roundRect(ctx, x + 1.5, y + 1.5, cardW - 3, cardH - 3, cardW * 0.09); ctx.stroke();
+        // a tick of the shell it would land: rank + the chain bonus you are on
+        const dmg = c.rank + CHAIN_DMG * chain;
+        const bw = cardW * 0.48, bh = cardW * 0.25;
+        ctx.fillStyle = 'rgba(8,11,20,0.92)';
+        roundRect(ctx, x + cardW - bw - 3, y + 3, bw, bh, bh * 0.42); ctx.fill();
+        ctx.strokeStyle = rgba(rgb, 0.8); ctx.lineWidth = 1;
+        roundRect(ctx, x + cardW - bw - 3.5, y + 2.5, bw + 1, bh + 1, bh * 0.45); ctx.stroke();
+        txt('♦' + dmg, x + cardW - bw / 2 - 3, y + bh * 0.74 + 3, bh * 0.6, '#ffe9c9');
+      }
+    }
+  }
+}
+
+function drawBattlefield(now) {
+  // the road: cold and dark at the treeline, warmer where the torches reach it
+  const g = ctx.createLinearGradient(0, btTop, 0, btBot);
+  g.addColorStop(0, 'rgba(5,8,14,0.60)');
+  g.addColorStop(0.30, 'rgba(9,13,21,0.24)');
+  g.addColorStop(1, 'rgba(22,13,10,0.42)');
+  ctx.fillStyle = g;
+  ctx.fillRect(PX, btTop, PW, btBot - btTop);
+  // fog on the far edge, so raiders walk out of something rather than blink in
+  const f = ctx.createLinearGradient(0, btTop - 4, 0, btTop + cellH);
+  f.addColorStop(0, 'rgba(7,10,17,0.70)');
+  f.addColorStop(1, 'rgba(7,10,17,0)');
+  ctx.fillStyle = f;
+  ctx.fillRect(PX, btTop - 4, PW, cellH + 4);
+  for (let l = 0; l < LANES; l++) {      // the lane wash, on top of the ground
+    const x = PX + laneW * l, c = LANE_RGB[l];
+    const lg = ctx.createLinearGradient(0, btTop, 0, btBot);
+    lg.addColorStop(0, rgba(c, 0.05));
+    lg.addColorStop(1, rgba(c, 0.15));
+    ctx.fillStyle = lg;
+    ctx.fillRect(x, btTop, laneW, btBot - btTop);
+    const th = threat(l);
+    if (th > 0) {                        // the closer the front raider, the hotter
+      const r = ctx.createLinearGradient(0, btTop, 0, btBot);
+      r.addColorStop(0, 'rgba(226,70,52,0)');
+      // capped where it still leaves the lane's own colour readable — at 0.39 all
+      // three lanes went uniformly red at once and the lane map disappeared
+      r.addColorStop(1, 'rgba(226,70,52,' + (0.04 + th * th * 0.26).toFixed(3) + ')');
+      ctx.fillStyle = r;
+      ctx.fillRect(x, btTop, laneW, btBot - btTop);
+    }
+  }
+  for (let l = 0; l <= LANES; l++) {     // rails, crisp over the wash
+    const rg = ctx.createLinearGradient(0, btTop, 0, btBot);
+    rg.addColorStop(0, 'rgba(255,255,255,0.09)');
+    rg.addColorStop(1, 'rgba(255,255,255,0.20)');
+    ctx.fillStyle = rg;
+    ctx.fillRect(Math.round(PX + laneW * l), btTop, 1, btBot - btTop);
+  }
+  for (let c = 1; c < CELLS; c++) {      // the rungs they walk down, one per tap
+    ctx.fillStyle = 'rgba(255,255,255,' + (0.022 + 0.05 * (c / CELLS)).toFixed(3) + ')';
+    ctx.fillRect(PX + 6, Math.round(btTop + cellH * c), PW - 12, 1);
+  }
+  ctx.lineWidth = 2; ctx.lineJoin = 'round';
+  for (let l = 0; l < LANES; l++) {      // the road has a direction, and it is at you
+    const cx = laneCX(l), wd = laneW * 0.17;
+    for (let n = 0; n < 3; n++) {
+      const p = ((now / 3000) + n / 3) % 1;
+      const y = btTop + (btBot - btTop) * p;
+      ctx.strokeStyle = rgba(LANE_RGB[l], (0.20 * Math.sin(Math.PI * p)).toFixed(3));
+      ctx.beginPath();
+      ctx.moveTo(cx - wd, y - 6); ctx.lineTo(cx, y + 3); ctx.lineTo(cx + wd, y - 6);
+      ctx.stroke();
+    }
+  }
+  for (let l = 0; l < LANES; l++) {      // craters waiting for the next arrival
+    if (!craters[l]) continue;
+    const cx = laneCX(l), cy = btTop + cellH * 0.5;
+    ctx.fillStyle = 'rgba(40,12,8,0.5)';
+    oval(cx, cy, laneW * 0.30, cellH * 0.22); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,176,166,0.75)'; ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    oval(cx, cy, laneW * 0.30, cellH * 0.22); ctx.stroke();
+    ctx.setLineDash([]);
+    const label = '◈' + craters[l];
+    if (sprites.uiBadge) {
+      // Sized to the TEXT, not to a fixed constant: "◈2" and "◈14" are
+      // different widths, and a badge cut to fit its own glyphs reads as a
+      // struck token, while a badge sized for the widest possible count
+      // would float visibly oversized around a one-digit tally most of the
+      // run. Measured once per draw (this only runs while a lane actually
+      // has craters banked, and it's one measureText call, not a loop) —
+      // not cached, because the label's width changes every time a shot
+      // lands with nothing to hit.
+      ctx.font = '800 15px ' + FONT;
+      const bh = Math.max(22, ctx.measureText(label).width * 1.55);
+      const bw = sprites.uiBadge.width / sprites.uiBadge.height * bh;
+      ctx.drawImage(sprites.uiBadge, cx - bw / 2, cy - bh / 2, bw, bh);
+    }
+    txt(label, cx, cy + 5, 15, '#ffb0a6');
+  }
+  // A raider entering the wave starts a cell ABOVE the road, so the loop below is
+  // clipped to it — otherwise he is drawn walking across the card pyramid on his
+  // way in. Only the top is closed off; the bottom stays open because the man in
+  // the last cell legitimately overhangs the gate line.
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, btTop, W, H - btTop); ctx.clip();
+  for (let l = 0; l < LANES; l++)
+    // Back to front. Raiders are taller than a cell now, so the man nearer the gate
+    // overlaps the man behind him and has to be painted last or he is painted INTO
+    // him. lanes[l] happens to hold them in arrival order today, but nothing
+    // enforces that — frontOf() scans for the highest cell rather than trusting the
+    // array — so the order is asked for here rather than assumed.
+    for (const k of drawOrder(lanes[l])) {
+      // everything below is a function of where he IS, not of the cell he is
+      // walking to, so the whole raider — size, light, shadow, health bar —
+      // travels with him instead of snapping when the step resolves
+      const cf = visCell(k, now);
+      const cx = laneCX(l), cy = cellY(cf);
+      const t01 = Math.max(0, cf / (CELLS - 1));
+      // near the gate = near to you: scale and opacity carry the distance, so
+      // the dangerous raider is also the biggest thing on the road
+      const d = 0.78 + 0.22 * t01;
+      const h = raiderH(d);
+      const flash = k.flash && now - k.flash < 180;
+      // A raider walking on from the fog is clipped away above the road, but his
+      // health bar hangs below him and is NOT — so the number arrived on its own,
+      // floating over an empty lane, a beat before the man did. Fading the whole
+      // figure in over that first step fixes it at the source and reads better
+      // than the pop did: he comes up out of the fog instead of through a hole
+      // cut in it. Folded into `al` so it carries the glow, the rim, the ground
+      // shadow and the bar in one place.
+      const enter = Math.min(1, Math.max(0, cf + 1));
+      const al = (0.80 + 0.20 * t01) * enter;
+      // How far into the light he has walked. The torches are at YOUR gate, which
+      // is the bottom of the road, so a raider is lit from below and from in front
+      // and gets brighter the closer he gets. That is the same thing the scale and
+      // the alpha already say, said once more in a way you feel rather than read.
+      const lit = 0.30 + 0.70 * t01;
+      ctx.globalAlpha = al;
+      // a ground glow in the lane's colour: the sprite is dark brown on a dark
+      // road and read as mud without it, and it reinforces the lane at the same time
+      const gl = ctx.createRadialGradient(cx, cy + h * 0.30, 1, cx, cy + h * 0.30, h * 0.62);
+      gl.addColorStop(0, rgba(LANE_RGB[l], 0.26));
+      gl.addColorStop(1, rgba(LANE_RGB[l], 0));
+      ctx.fillStyle = gl;
+      ctx.fillRect(cx - h * 0.62, cy + h * 0.30 - h * 0.62, h * 1.24, h * 1.24);
+      ctx.fillStyle = 'rgba(0,0,0,' + (0.30 + 0.26 * lit) + ')';
+      oval(cx, cy + h * 0.44, h * (0.26 + 0.08 * lit), h * 0.10); ctx.fill();
+      ctx.save();
+      if (walkFrames || idleFrames || sprites.bandit) {
+        // Which pose. Mid-step he is walking: a cell-step is half a stride
+        // (WALK_HALF frames) and `steps` carries which half he is on, so the gait
+        // runs on continuously across turns instead of restarting; `foot`
+        // staggers the roster. The rest of the time he is standing and breathing.
+        // The two strips were cut from one crop rect and trimmed against each
+        // other, so the swap at either end of a step changes his POSE and nothing
+        // else — no jump in size, height or footing.
+        let sp = sprites.bandit;
+        const walking = k.stepT != null && now - k.stepT < STEP_MS;
+        if (walking && walkFrames) {
+          const p = Math.min(1, Math.max(0, (now - k.stepT) / STEP_MS));
+          const i = (k.foot || 0) + (k.steps || 0) * WALK_HALF + Math.floor(p * WALK_HALF);
+          sp = walkFrames[((i % WALK_N) + WALK_N) % WALK_N];
+        } else if (idleFrames) {
+          sp = idlePose(k, now);
+        } else if (walkFrames) {
+          // no idle art: hold the pose he planted on, which is a stance rather
+          // than a man frozen in mid-air
+          const i = (k.foot || 0) + (k.steps || 0) * WALK_HALF + WALK_HALF - 1;
+          sp = walkFrames[((i % WALK_N) + WALK_N) % WALK_N];
+        }
+        const fy = cy + h * 0.42;
+        // 1. a lane-coloured halo behind him, so he separates from the mud and
+        //    carries his lane even where the road wash is dark.
+        //    The halo is built from ONE pose for every frame of the cycle: it is a
+        //    blurred silhouette bled out past the sprite's own edge, so no one can
+        //    tell which pose threw it, and baking a glow per pose per lane means
+        //    thirty-three padded canvases instead of three — several megabytes of
+        //    texture on a phone to render a difference nobody can see.
+        const gs = idleFrames ? idleFrames[0] : (walkFrames ? walkFrames[0] : sp);
+        ctx.globalAlpha = al * (0.22 + 0.26 * lit);
+        drawGlow(glowed(gs, LANE_COL[l]), gs, cx, fy, h);
+        // 2. the torchlight itself: a warm silhouette offset DOWN and out, which
+        //    leaves a rim along his underside — one draw either side is enough,
+        //    a single centred one just reads as a drop shadow in the wrong colour
+        const rim = tinted(sp, '#ffc47a'), o = Math.max(1, h * 0.045);
+        ctx.globalAlpha = al * 0.92 * lit;
+        drawSprite(rim, cx - o * 0.8, fy + o, h);
+        drawSprite(rim, cx + o * 0.8, fy + o, h);
+        // 3. and the raider on top of his own rim
+        ctx.globalAlpha = al;
+        if (flash) { ctx.shadowColor = '#fff'; ctx.shadowBlur = 20; }
+        drawSprite(sp, cx, fy, h);
+      }
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    }
+  // Every bar AFTER every man. A raider's bar hangs below his feet, which is inside
+  // the body of whoever is standing in the cell in front of him — drawn inline, the
+  // nearer man paints over the bar of the man behind, and how much health is left is
+  // the one number on the road you cannot afford to lose. Bars are ~25px of stack
+  // against a cellH of 53, so they never reach each other.
+  for (let l = 0; l < LANES; l++)
+    for (const k of lanes[l]) {
+      // recomputed rather than carried over from the loop above: five arithmetic
+      // lines is cheaper than the per-frame garbage of stashing them
+      const cf = visCell(k, now), cy = cellY(cf), cx = laneCX(l);
+      const t01 = Math.max(0, cf / (CELLS - 1));
+      const d = 0.78 + 0.22 * t01, h = raiderH(d);
+      ctx.globalAlpha = (0.80 + 0.20 * t01) * Math.min(1, Math.max(0, cf + 1));
+      // A man in the LAST cell stands with his boots over the gate line, so his bar
+      // hangs into the gate band — which is painted after the road and swallows it.
+      // That predates the raiders growing (at the old height it landed at 696.5
+      // against a gate line of 691.3) and is 3px more true now. Clamping it back
+      // inside the road was tried and taken out: the road is full at that end. The
+      // bar has to clear the battlements, which start 10px ABOVE the gate line, and
+      // it has to stay below the health number of the man one cell back — and those
+      // two bounds cross. Every arrangement that fits is a 1px arrangement. Left as
+      // it is rather than shipped as a knife-edge; the fix belongs to the gate band.
+      const bw = Math.min(laneW * 0.5, 54) * d, bx = cx - bw / 2, by = cy + h * 0.48;
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      roundRect(ctx, bx - 1, by - 1, bw + 2, 7, 3.5); ctx.fill();
+      const fr = Math.max(0, k.hp / k.max);
+      ctx.fillStyle = fr > 0.5 ? '#7fd98a' : fr > 0.25 ? '#e8c04a' : '#e8624a';
+      roundRect(ctx, bx, by, Math.max(2, bw * fr), 5, 2.5); ctx.fill();
+      // Grimdark's road is dark mud, so a near-white numeral has always been
+      // enough on its own. Bright's road runs over green grass at the lane
+      // edges, where the same numeral can wash out — rather than pick a
+      // colour that has to work against grass, mud AND the raider's own
+      // boots all at once, bright gets a dark drop shadow behind the same
+      // near-white ink instead (raiderHpShadow is null for grim, so this is
+      // a no-op there: save/restore around a shadow that's never set).
+      const hpSh = pal().raiderHpShadow;
+      ctx.save();
+      if (hpSh) { ctx.shadowColor = hpSh; ctx.shadowBlur = 3; ctx.shadowOffsetY = 1; }
+      txt(String(k.hp), cx, by + 18, 10 * d + 2, pal().raiderHp);
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    }
+  ctx.restore();                         // done with the road clip
+  for (const s of shots) {               // tracers, with a hot white core
+    const t = (now - s.t0) / 260;
+    if (t >= 1) continue;
+    const a = Math.max(0, t - 0.28), b = Math.min(1, t + 0.16);
+    const xa = s.x0 + (s.x1 - s.x0) * a, ya = s.y0 + (s.y1 - s.y0) * a;
+    const xb = s.x0 + (s.x1 - s.x0) * b, yb = s.y0 + (s.y1 - s.y0) * b;
+    ctx.save();
+    ctx.globalAlpha = 1 - t;
+    ctx.lineCap = 'round';
+    ctx.shadowColor = s.col; ctx.shadowBlur = 14;
+    ctx.strokeStyle = s.col; ctx.lineWidth = 4.5;
+    ctx.beginPath(); ctx.moveTo(xa, ya); ctx.lineTo(xb, yb); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.92)'; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(xa, ya); ctx.lineTo(xb, yb); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawGate(now) {
+  const top = btBot, hurt = 1 - Math.max(0, keepHP / START_HP);
+  const gb = pal().gateBase;
+  const g = ctx.createLinearGradient(0, top, 0, top + gateH);
+  g.addColorStop(0, gb[0]); g.addColorStop(0.45, gb[1]); g.addColorStop(1, gb[2]);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, top, W, H - panelH - top);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, top - 10, W, gateH + 10); ctx.clip();
+  if (sprites.uiWall) {
+    // Tile width comes from the SOURCE aspect (512/217) scaled to gateH, not
+    // to the clip band's taller (gateH+10) height — gateH is the span the
+    // art's crenel-floor-to-merlon-top distance was drawn to read at, and
+    // the extra 10px is the merlons' own overhang, which is what drawing
+    // from top-10 puts into that band. A raider's health bar can reach into
+    // this same overhang (see the note on that loop above) and the sky
+    // between merlons is transparent, so on the last cell it now shows
+    // through the gap rather than being fully hidden — see NOTES.md; left
+    // alone on purpose, the gate band isn't being restructured to fix it.
+    // Drawn gateH+10 tall, not gateH. At gateH the tile ended 10px short of the
+    // band's bottom and left a strip of the base gradient showing under the wall
+    // — invisible in grimdark, where the base is near-black and so is the bottom
+    // course of the stone, and glaring in bright, where a black band appeared
+    // under a pale blue rampart with "THE GATE" lying half on each. The extra
+    // 10px is a ~22% vertical stretch on the tile, which on a course of stone
+    // blocks is not a thing anyone can see; a visible black strip is.
+    // tileW still comes from gateH alone, so the merlons keep the size they were
+    // drawn to read at and the stretch does not widen them to match.
+    const tileW = gateH * (512 / 217);
+    const n = Math.ceil(W / tileW);
+    for (let i = 0; i < n; i++)
+      ctx.drawImage(sprites.uiWall, i * tileW, top - 10, tileW, gateH + 10);
+  } else {
+    const mw = Math.max(13, W / 26);     // battlements, so the wall reads as a wall
+    for (let x = -mw; x < W + mw; x += mw * 1.9) {
+      ctx.fillStyle = '#332d25'; ctx.fillRect(x, top - 10, mw, 13);
+      ctx.fillStyle = 'rgba(255,255,255,0.11)'; ctx.fillRect(x, top - 10, mw, 1.5);
+    }
+  }
+  if (sprites.keep) {
+    const kh = gateH * 3.0, kw = sprites.keep.width / sprites.keep.height * kh;
+    ctx.globalAlpha = 0.3;
+    ctx.drawImage(sprites.keep, W / 2 - kw / 2, top + gateH - kh * 0.9, kw, kh);
+    ctx.globalAlpha = 1;
+  }
+  const pulse = 0.82 + Math.sin(now / 380) * 0.18;   // torchlight, reddening as you lose
+  for (const fx of [0.20, 0.80]) {
+    const cx = PX + PW * fx, cy = top + gateH * 0.30, rad = gateH * 1.6;
+    const rg = ctx.createRadialGradient(cx, cy, 1, cx, cy, rad);
+    rg.addColorStop(0, 'rgba(255,' + Math.round(192 - hurt * 88) + ',' +
+                    Math.round(112 - hurt * 72) + ',' + (0.36 * pulse).toFixed(3) + ')');
+    rg.addColorStop(1, 'rgba(255,150,80,0)');
+    ctx.fillStyle = rg;
+    ctx.fillRect(cx - rad, top - 10, rad * 2, gateH + 10);
+  }
+  if (sprites.hero) {
+    drawSprite(sprites.hero, PX + PW * 0.16, top + gateH - 3, gateH * 0.86);
+    ctx.save();
+    ctx.translate(PX + PW * 0.84, 0); ctx.scale(-1, 1);
+    drawSprite(sprites.hero, 0, top + gateH - 3, gateH * 0.86);
+    ctx.restore();
+  }
+  ctx.restore();
+  ctx.fillStyle = 'rgba(226,70,52,' + (0.34 + hurt * 0.42).toFixed(2) + ')';
+  ctx.fillRect(0, top, W, 2);
+  txtSp('THE GATE', W / 2, top + gateH - 7, 10.5, inkPal('uiWall').gateLabel, 2.6);
+}
+
+function drawPanel(now) {
+  const top = H - panelH;
+  // The tray's own flat-fill fallback (just below) is dark regardless of
+  // style — inkPal falls back to grim's ink whenever it's the one in use, so
+  // these labels don't go dark-on-dark the moment ui-tray fails to load.
+  const P = inkPal('uiTray');
+  if (sprites.uiTray) {
+    // charred-timber footer band, drawn through the home-indicator strip
+    // exactly like the flat fill it replaces, so the panel still reaches the
+    // true bottom edge under viewport-fit=cover.
+    ctx.drawImage(sprites.uiTray, 0, top, W, panelH + safeB);
+  } else {
+    ctx.fillStyle = 'rgba(10,13,22,0.93)';
+    ctx.fillRect(0, top, W, panelH + safeB);   // through the home-indicator strip
+  }
+  // the panel's top rule is cut into the three lane colours, in position, so the
+  // board column stays legible as a lane map right down to the bottom of the screen
+  ctx.fillStyle = 'rgba(140,170,220,0.22)';
+  ctx.fillRect(0, top, PX, 2); ctx.fillRect(PX + PW, top, W - PX - PW, 2);
+  for (let l = 0; l < LANES; l++) {
+    ctx.globalAlpha = 0.6;
+    ctx.fillStyle = LANE_COL[l];
+    ctx.fillRect(PX + laneW * l, top, laneW, 2);
+    ctx.globalAlpha = 1;
+  }
+
+  const cy = H - 12 - bladeH / 2;
+  const bx = W / 2 - 14 - bladeW / 2, by = cy - bladeH / 2;
+  ctx.save();
+  ctx.shadowColor = 'rgba(255,206,102,0.8)'; ctx.shadowBlur = 16;
+  drawCardShell(bx, by, bladeW, bladeH);
+  ctx.restore();
+  if (blade) {
+    drawRankPip(bx, by, bladeW, blade.rank, blade.suit);
+    // the pick has no lane of its own — it is the piece you are holding, not a
+    // gun on the wall — so its ordnance is drawn in brass
+    drawWeapon(bx + bladeW * 0.10, by + bladeH * 0.31, bladeW * 0.80, bladeH * 0.53,
+               blade.rank, BRASS, false);
+  }
+  txtSp('YOUR PICK', bx + bladeW / 2, by - 8, 10, P.panelPick, 1.8);
+  if (blade)
+    txt('cuts ' + cutList(blade.rank).map(r => RANK_TXT[r]).join(' '),
+        bx + bladeW / 2, H - 4, 11.5, P.panelCuts);
+
+  const rw = bladeW * 0.82, rh = bladeH * 0.82;
+  const rx = PX + PW - 16 - rw, ry = cy - rh / 2;
+  ui.stock = { x: rx - 10, y: ry - 10, w: rw + 20, h: rh + 20 };
+  const urge = !hasCut() ? 0.5 + Math.sin(now / 200) * 0.5 : 0;
+  // 0 -> 1 over the first quarter-second after the pile was tapped
+  const press = Math.max(0, 1 - (now - pileFx) / 260);
+  ctx.save();
+  if (urge > 0) { ctx.shadowColor = 'rgba(140,190,255,' + (0.4 + urge * 0.6) + ')'; ctx.shadowBlur = 10 + urge * 16; }
+  if (press > 0) {                          // the stack takes the tap: squashes and dips
+    ctx.translate(rx + rw / 2, ry + rh / 2 + 3 * press);
+    ctx.scale(1 - 0.075 * press, 1 - 0.075 * press);
+    ctx.translate(-(rx + rw / 2), -(ry + rh / 2));
+    ctx.shadowColor = 'rgba(180,215,255,' + (0.75 * press) + ')';
+    ctx.shadowBlur = 22 * press;
+  }
+  for (let i = 2; i >= 0; i--) {
+    const o = i * 3;
+    if (sprites.back) ctx.drawImage(sprites.back, rx + o, ry - o, rw, rh);
+    else {
+      ctx.fillStyle = i === 0 ? '#2c4a7a' : '#22385c';
+      roundRect(ctx, rx + o, ry - o, rw, rh, rw * 0.1); ctx.fill();
+    }
+  }
+  ctx.restore();
+  txtSp('NEW PICK', rx + rw / 2, ry - 16, 10, P.panelNew, 1.8);
+  // One card flies to the pick for every card the rummage went through. This is the
+  // feedback AND the receipt: you do not have to read the counter to see that a bad
+  // rank cost you four off the pile, you watched four leave.
+  const flightMs = 300, stagger = 55;
+  if (pileBurn && now - pileFx < flightMs + pileBurn * stagger) {
+    const x0 = rx + rw / 2, y0 = ry + rh / 2;
+    const x1 = bx + bladeW / 2, y1 = by + bladeH / 2;
+    for (let i = 0; i < pileBurn; i++) {
+      const p = (now - pileFx - i * stagger) / flightMs;
+      if (p <= 0 || p >= 1) continue;
+      const e = p * p * (3 - 2 * p);        // smoothstep, so it eases in and out
+      const arc = Math.sin(p * Math.PI);
+      const fw = rw * (0.42 + 0.08 * arc), fh = rh * (0.42 + 0.08 * arc);
+      const fx = x0 + (x1 - x0) * e - fw / 2, fy = y0 + (y1 - y0) * e - fh / 2 - 22 * arc;
+      ctx.save();
+      ctx.globalAlpha = 0.25 + 0.75 * (1 - p);
+      if (sprites.back) ctx.drawImage(sprites.back, fx, fy, fw, fh);
+      else { ctx.fillStyle = '#2c4a7a'; roundRect(ctx, fx, fy, fw, fh, fw * 0.12); ctx.fill(); }
+      ctx.restore();
+    }
+  }
+  ctx.fillStyle = press > 0 ? 'rgba(24,42,74,' + (0.88 + 0.12 * press) + ')' : 'rgba(10,14,26,0.88)';
+  roundRect(ctx, rx + rw / 2 - 15, ry + rh - 20, 30, 19, 9); ctx.fill();
+  ctx.strokeStyle = 'rgba(160,200,255,' + (0.35 + 0.55 * press) + ')';
+  ctx.lineWidth = 1 + press;
+  roundRect(ctx, rx + rw / 2 - 15, ry + rh - 20, 30, 19, 9); ctx.stroke();
+  txt(String(stock.length), rx + rw / 2, ry + rh - 6, 13 + 3 * press,
+      press > 0 ? '#ffffff' : '#dce8ff');
+  // the price of the pile, printed on the pile — this is the one rule players kept
+  // having to be told, and it sits in the same slot as the pick's "cuts" line so
+  // the two halves of the tap decision are legible side by side
+  txt('they advance', rx + rw / 2, H - 4, 11.5,
+      press > 0 ? P.panelAdvancePress : P.panelAdvance);
+
+  const cw = bladeW * 0.82, lx = PX + 16;
+  txtSp('CHAIN', lx + cw / 2, cy - 16, 10, P.panelPick, 1.8);
+  ctx.save();
+  if (chain > 1) { ctx.shadowColor = 'rgba(126,240,160,0.55)'; ctx.shadowBlur = 12; }
+  ctx.fillStyle = chain > 1 ? 'rgba(126,240,160,0.17)' : 'rgba(255,255,255,0.055)';
+  roundRect(ctx, lx, cy - 12, cw, 42, 10); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = chain > 1 ? 'rgba(143,240,176,0.55)' : 'rgba(255,255,255,0.09)';
+  ctx.lineWidth = 1;
+  roundRect(ctx, lx + 0.5, cy - 11.5, cw - 1, 41, 10); ctx.stroke();
+  txt('x' + Math.max(1, chain), lx + cw / 2, cy + 18, 24, chain > 1 ? '#8ff0b0' : P.chainDim);
+  txt(chain > 1 ? '+' + CHAIN_DMG * (chain) + ' dmg' : 'no bonus', lx + cw / 2, cy + 44, 11,
+      chain > 1 ? '#8ff0b0' : P.chainDim);
+  const w = WAVES[waveIdx];
+  txt('left ' + (w.roster - spawned + aliveCount()), lx + cw / 2, cy + 60, 11, P.chainLeft);
+}
+
+function drawHUD(now) {
+  if (sprites.uiHud) {
+    // Drawn edge to edge, stretched independently in both axes. Horizontal
+    // stretch is fine — it's a repeating band, not a portrait. The vertical
+    // stretch is the one to watch: source is 217px tall and hudH clamps to
+    // 84-100 (raised from 64-84 to seat the in-play style toggle — see
+    // styleToggle), so this squeezes everything in the image by the SAME
+    // ratio, including the bronze beading along the bottom edge. Re-checked
+    // at both new clamp ends: a uniform squeeze keeps the beading a thin
+    // bright line at 84 and at 100 rather than smearing it, because nothing
+    // here crops or nine-slices — every row of the source moves by the same
+    // factor.
+    ctx.drawImage(sprites.uiHud, 0, 0, W, hudH);
+  } else {
+    const hg = ctx.createLinearGradient(0, 0, 0, hudH);
+    hg.addColorStop(0, 'rgba(6,9,15,0.94)');
+    hg.addColorStop(1, 'rgba(8,11,18,0.80)');
+    ctx.fillStyle = hg;
+    ctx.fillRect(0, 0, W, hudH);
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    ctx.fillRect(0, hudH - 1, W, 1);
+  }
+  // The gradient fallback just above is dark regardless of style; inkPal
+  // keeps this text on grim's ink whenever that's the branch that ran.
+  const P = inkPal('uiHud');
+  const y0 = hudH * 0.42;
+  txt('WAVE ' + (waveIdx + 1) + '/' + WAVES.length, PX + PW - 14, y0, 13, P.hudWave, 'right');
+  txt('SCORE ' + score, PX + PW - 14, y0 + 17, 12.5, P.hudScore, 'right');
+  txt('BEST ' + best, PX + PW - 14, y0 + 32, 10.5, P.hudBest, 'right');
+  // the bar has to start clear of the fixed "‹ Arcade" chip in the top-left, and
+  // its label sits UNDER it — beside it, the two overlapped each other
+  const bw = Math.min(150, PW * 0.30), bx = PX + 104;
+  // 14px was sized for a flat rounded rect and was never going to survive
+  // contact with real art — at 14px the housing's rim and rivet are 2-3px of
+  // anti-aliased mush. Grown to hudH*0.27, clamped to 17-23px: the clamp
+  // floor is what an 84px hudH (the small-screen end, raised from 64 to seat
+  // the in-play style toggle — see styleToggle) actually allows without the
+  // KEEP label or the HP number colliding with anything below it, and the
+  // ceiling is just "don't keep growing past the point the art still looks
+  // like a status bar and not a plaque." Neither WAVE/SCORE/BEST on the
+  // right nor the arcade chip on the left ever got close to binding — hudH's
+  // own clamp is the only constraint that mattered in practice.
+  const bh = Math.max(17, Math.min(23, hudH * 0.27));
+  const by = y0 - 11;
+  const f = Math.max(0, keepHP / START_HP);
+  const base = hpFlash > 0 ? '#ffd0c8' : (f > 0.5 ? '#7fd98a' : f > 0.25 ? '#e8c04a' : '#e8624a');
+  let fillX, fillY, fillW, fillH;
+  if (sprites.uiBar) {
+    // Cap width scaled by the height ratio, exactly like button() does with
+    // UI_BTN_SRC — keeps the rivet the thickness it was drawn at rather than
+    // squashing it as the bar gets pulled wider than the source's 2.36:1.
+    const capW = UI_BAR_SRC.l * (bh / sprites.uiBar.height);
+    drawNineSlice(sprites.uiBar, bx, by, bw, bh, UI_BAR_SRC, { l: capW, r: capW, t: 0, b: 0 });
+    // The fill goes INSIDE the trough, not over the rim: capW is also where
+    // the trough starts (see the UI_BAR_SRC comment), and UI_BAR_TROUGH_V is
+    // the same measurement on the vertical axis.
+    fillX = bx + capW; fillW = Math.max(0, bw - capW * 2);
+    fillY = by + bh * UI_BAR_TROUGH_V; fillH = bh * (1 - UI_BAR_TROUGH_V * 2);
+  } else {
+    ctx.fillStyle = 'rgba(255,255,255,0.10)';
+    roundRect(ctx, bx, by, bw, bh, bh / 2); ctx.fill();
+    fillX = bx; fillY = by; fillW = bw; fillH = bh;
+  }
+  const fw = Math.max(3, fillW * f);
+  ctx.fillStyle = base;
+  roundRect(ctx, fillX, fillY, fw, fillH, fillH / 2); ctx.fill();
+  const gl = ctx.createLinearGradient(0, fillY, 0, fillY + fillH);   // a lit top on the bar
+  gl.addColorStop(0, 'rgba(255,255,255,0.30)');
+  gl.addColorStop(0.55, 'rgba(255,255,255,0)');
+  gl.addColorStop(1, 'rgba(0,0,0,0.22)');
+  ctx.fillStyle = gl;
+  roundRect(ctx, fillX, fillY, fw, fillH, fillH / 2); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,0.30)';                       // quarter ticks
+  for (let q = 1; q < 4; q++) ctx.fillRect(fillX + fillW * q / 4, fillY + 2, 1, Math.max(2, fillH - 4));
+  if (!sprites.uiBar) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.16)'; ctx.lineWidth = 1;
+    roundRect(ctx, bx + 0.5, by + 0.5, bw - 1, bh - 1, bh / 2 - 0.5); ctx.stroke();
+  }
+  txt(Math.ceil(keepHP) + '', bx + bw + 8, by + bh / 2 + 4, 12, P.hudHp, 'left');
+  txtSp('KEEP', bx + 20, by + bh + 13, 9.5, P.hudKeep, 1.6);
+  if (artLimited) txt('art limited (open via http)', PX + 8, hudH - 5, 9.5, 'rgba(255,255,255,0.28)', 'left');
+  // Below the "‹ Arcade" chip (reserved to y 36) and left of the HP bar
+  // (starts x 104 on every phone width) — see styleToggle's own comment for
+  // why this is the one pocket in the band that fits a 44x44 target. Pinned
+  // 38..82 rather than centred in the now-taller hudH clamp: the extra room
+  // hudH picks up above H≈940 is spare, not something this control needs.
+  ui.styleToggle = styleToggle(40, 60, 64, 32, P);
+}
+
+function drawFX(now) {
+  for (const g of rings) {               // muzzle flash at the card, burst at the target
+    const t = (now - g.t0) / g.life;
+    if (t < 0 || t >= 1) continue;
+    ctx.save();
+    ctx.globalAlpha = (1 - t) * 0.8;
+    ctx.strokeStyle = g.col; ctx.lineWidth = 1.5 + (1 - t) * 2.5;
+    ctx.beginPath();
+    ctx.arc(g.x, g.y, g.r0 + (g.r1 - g.r0) * (1 - Math.pow(1 - t, 2)), 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (const d of dying) {
+    const t = (now - d.t0) / 460;
+    if (t >= 1) continue;
+    ctx.save();
+    ctx.globalAlpha = 1 - t;
+    if (d.fell) {
+      ctx.translate(d.x + cardW / 2, d.y + t * 26);
+      ctx.rotate(t * 1.2);
+      if (sprites.bandit) drawSprite(sprites.bandit, 0, cardH * 0.4, cardH * 0.62);
+    } else {
+      ctx.translate(d.x + cardW / 2, d.y + cardH / 2 - t * 20);
+      ctx.rotate(t * 0.5); ctx.scale(1 + t * 0.22, 1 + t * 0.22);
+      drawCardShell(-cardW / 2, -cardH / 2, cardW, cardH);
+      drawRankPip(-cardW / 2, -cardH / 2, cardW, d.rank, d.suit);
+      drawWeapon(-cardW * 0.40, -cardH / 2 + cardH * 0.31, cardW * 0.80, cardH * 0.53,
+                 d.rank, d.col || BRASS, false);
+      if (sprites.slash) {
+        const h = cardH * 1.2, w2 = sprites.slash.width / sprites.slash.height * h;
+        ctx.globalAlpha = (1 - t) * 0.9;
+        ctx.drawImage(sprites.slash, -w2 / 2, -h / 2, w2, h);
+      }
+    }
+    ctx.restore();
+  }
+  for (const p of parts) {
+    const t = (now - p.t0) / p.life;
+    if (t >= 1) continue;
+    ctx.globalAlpha = 1 - t;
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x + p.vx * (now - p.t0), p.y + p.vy * (now - p.t0) + 0.00035 * Math.pow(now - p.t0, 2),
+                 p.s, p.s);
+    ctx.globalAlpha = 1;
+  }
+  for (const f of floaters) {
+    const t = (now - f.t0) / 900;
+    if (t >= 1) continue;
+    ctx.globalAlpha = 1 - t;
+    txt(f.txt, f.x, f.y - t * 34, f.size, f.color);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function button(x, y, w, h, label, sub) {
+  if (!sprites.uiBtn) {
+    // Flat-fill fallback: the whole original button, kept verbatim. This is
+    // hard requirement #5 (resilient art loading) — it has to run standalone
+    // whenever the bronze bar fails to load, not only look plausible in a diff.
+    ctx.save();
+    ctx.shadowColor = 'rgba(90,160,255,0.5)'; ctx.shadowBlur = 22;
+    roundRect(ctx, x, y, w, h, 14);
+    ctx.fillStyle = '#78b0ff'; ctx.fill();
+    ctx.restore();
+    const g = ctx.createLinearGradient(0, y, 0, y + h);
+    g.addColorStop(0, 'rgba(255,255,255,0.30)');
+    g.addColorStop(0.55, 'rgba(255,255,255,0)');
+    g.addColorStop(1, 'rgba(0,20,60,0.22)');
+    ctx.fillStyle = g;
+    roundRect(ctx, x, y, w, h, 14); ctx.fill();
+    txtSp(label, x + w / 2, y + h / 2 + (sub ? -1 : 7), 18, '#07101d', 1.4);
+    if (sub) txt(sub, x + w / 2, y + h / 2 + 17, 11.5, 'rgba(7,16,29,0.68)');
+    return { x, y, w, h };
+  }
+  // `last` is the timestamp of the most recent rAF tick (set in frame(), just
+  // above render()), which is already current by the time any drawXxx runs —
+  // reusing it here is what lets the pulse breathe without threading `now`
+  // through this call and its three sites.
+  const pulse = 0.5 + 0.5 * Math.sin(last / 620);
+  // The glow's caster is INSET, and dim. Cast from the button's own rect at full
+  // strength it spilled past all four edges, and because the art is opaque right
+  // out to those edges the only place the spill had room to show was the corners:
+  // four hard cream squares sitting outside a bronze pill, which read as a
+  // rendering fault rather than as light. Pulled 6px in and dropped to a third of
+  // the alpha, what escapes is a soft warm halo that agrees with the amber rim
+  // light already painted into the bar.
+  ctx.save();
+  ctx.shadowColor = 'rgba(255,168,74,' + (0.16 + 0.18 * pulse).toFixed(2) + ')';
+  ctx.shadowBlur = 12 + 9 * pulse;
+  roundRect(ctx, x + 6, y + 6, w - 12, h - 12, 12);
+  ctx.fillStyle = '#000'; ctx.fill();       // shadow caster only — the art above hides it
+  ctx.restore();
+  // Cap destination width scaled by the height ratio: the source is 2.36:1
+  // and this button is drawn as wide as 3.66:1, so stretching the caps by the
+  // same factor as the middle would squash the bronze border to a hairline and
+  // drag the rivets in from the ends. Scaling by h/src.height instead keeps the
+  // border the thickness it was drawn at, however wide the middle gets pulled.
+  const capW = UI_BTN_SRC.l * (h / sprites.uiBtn.height);
+  drawNineSlice(sprites.uiBtn, x, y, w, h, UI_BTN_SRC, { l: capW, r: capW, t: 0, b: 0 });
+  // #07101d (dark-on-light-blue) vanishes on a dark gunmetal face; cream with a
+  // dark soft shadow behind it is what holds against the mottled brushed metal.
+  // Bright's button is the opposite problem — a dark ink already reads fine on
+  // gold, and a dark shadow behind dark ink is just a smear — so btnLabelShadow
+  // is null there and this save/restore around it is a no-op.
+  ctx.save();
+  const btnSh = pal().btnLabelShadow;
+  if (btnSh) { ctx.shadowColor = btnSh; ctx.shadowBlur = 5; ctx.shadowOffsetY = 1; }
+  txtSp(label, x + w / 2, y + h / 2 + (sub ? -1 : 7), 18, pal().btnLabel, 1.4);
+  if (sub) txt(sub, x + w / 2, y + h / 2 + 17, 11.5, pal().btnSub);
+  ctx.restore();
+  return { x, y, w, h };
+}
+// A near-black curtain, painted under everything the title and end screens
+// draw, over whatever the road/background looks like underneath. It's the
+// one place in the palette split that stays a single constant rather than a
+// per-style pal field: it darkens the scene down before any style-specific
+// art or ink lands on top of it, so text that sits directly on the curtain
+// (see word/tag in drawTitle) can stay light in BOTH styles — the curtain is
+// what makes the background under it irrelevant, not something that needs to
+// match the background. Checked by screenshot in both styles.
+function veil(a) { ctx.fillStyle = 'rgba(5,7,12,' + a + ')'; ctx.fillRect(0, 0, W, H); }
+// A plate behind the end-of-wave numbers, and now the title screen's copy
+// block, so they sit on something. cornerScale shrinks UI_PLATE_SRC before
+// handing it to the nine-slice — see the comment on that constant for why a
+// small box needs it scaled down at all.
+function plate(cx, top, w, h, cornerScale) {
+  const x = cx - w / 2;
+  if (!sprites.uiPlate) {
+    ctx.fillStyle = 'rgba(12,16,26,0.72)';
+    roundRect(ctx, x, top, w, h, 18); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.10)'; ctx.lineWidth = 1;
+    roundRect(ctx, x + 0.5, top + 0.5, w - 1, h - 1, 18); ctx.stroke();
+    return;
+  }
+  const cs = cornerScale || 0.46;
+  const src = UI_PLATE_SRC;
+  drawNineSlice(sprites.uiPlate, x, top, w, h, src,
+                { l: src.l * cs, r: src.r * cs, t: src.t * cs, b: src.b * cs });
+}
+
+// The rule is a picture, not a paragraph: a card sitting over a lane, and the
+// shot going where the card is. Two lines of prose never landed this as well.
+function drawLaneDiagram(cx, stripTop, lw, lh) {
+  const x0 = cx - lw * 1.5;
+  for (let l = 0; l < LANES; l++) {
+    const x = x0 + lw * l;
+    const g = ctx.createLinearGradient(0, stripTop, 0, stripTop + lh);
+    g.addColorStop(0, rgba(LANE_RGB[l], l === 2 ? 0.06 : 0.02));
+    g.addColorStop(1, rgba(LANE_RGB[l], l === 2 ? 0.28 : 0.10));
+    ctx.fillStyle = g;
+    ctx.fillRect(x, stripTop, lw, lh);
+    ctx.strokeStyle = rgba(LANE_RGB[l], l === 2 ? 0.55 : 0.22); ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, stripTop + 0.5, lw - 1, lh - 1);
+  }
+  const tx = x0 + lw * 2.5;
+  if (sprites.bandit) drawSprite(sprites.bandit, tx, stripTop + lh - 5, lh * 0.52);
+  const cw = lw * 0.68, ch = cw * 1.34, cxx = tx - cw / 2, cyy = stripTop - ch - 18;
+  ctx.save();
+  ctx.shadowColor = rgba(LANE_RGB[2], 0.9); ctx.shadowBlur = 16;
+  drawCardShell(cxx, cyy, cw, ch);
+  ctx.restore();
+  drawRankPip(cxx, cyy, cw, 5, 1);         // a rank from wave one's own band
+  drawWeapon(cxx + cw * 0.10, cyy + ch * 0.31, cw * 0.80, ch * 0.53, 5, LANE_COL[2], false);
+  ctx.fillStyle = LANE_COL[2];
+  roundRect(ctx, cxx + cw * 0.09, cyy + ch - 10, cw * 0.82, 6, 3); ctx.fill();
+  ctx.strokeStyle = LANE_COL[2]; ctx.lineWidth = 2;
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath(); ctx.moveTo(tx, cyy + ch + 3); ctx.lineTo(tx, stripTop + lh * 0.34); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(tx - 6, stripTop + lh * 0.34 - 8);
+  ctx.lineTo(tx + 6, stripTop + lh * 0.34 - 8);
+  ctx.lineTo(tx, stripTop + lh * 0.34 + 4);
+  ctx.closePath(); ctx.fill();
+  txt('a card fires into the lane it sits over', cx, stripTop + lh + 20,
+      Math.min(12.5, W * 0.034), 'rgba(255,255,255,0.55)');
+}
+// A self-contained pill: its own translucent dark backing plus light text,
+// same in both styles, unlike everything else this file just got a `pal`
+// for. It doesn't need one — this is drawn directly on veil()'s near-black
+// curtain (see the comment on veil), not on either style's art, so the
+// contrast problem the palette split exists to solve doesn't apply here.
+//
+// `h` is what's actually painted (the caller shrinks it on short viewports —
+// see drawTitle); the hit rect returned is BUILD_GUIDE's 44px floor
+// regardless, centred on the same midpoint, so the extra reach is invisible
+// — it just extends into the gap above and below the pill rather than
+// costing the title screen 44px of visible chrome it does not have to spare
+// at the shorter end of the viewport sweep (see NOTES.md).
+// The in-HUD sibling of styleChip below — same job (switch artStyle) but a
+// different shape, because the HUD has nowhere near the title screen's room.
+// Measured at 390x844: the only gap in the top bar clear of the fixed
+// "‹ Arcade" chip (reserved to x 100, y 36), the HP bar (starts x 104) and
+// the WAVE/SCORE/BEST stack (right-aligned, starts ~x 260-310 depending on
+// digit count) is a strip too narrow for two 44px-wide chips side by side —
+// at 320px wide the HP-bar-to-stack gap is 12px, nowhere close. The one
+// pocket that holds a 44x44 target at every tested width is below the
+// arcade chip and left of the HP bar, which is fixed at x 104 on every phone
+// width (PX is 0 up to W=460). So this is the single-toggle fallback the
+// task called out, not the two-chip preferred design: one hit rect, both
+// styles shown as swatches, the active one ringed, tapping always swaps to
+// the other (setStyle's own name===artStyle guard makes a same-style tap
+// impossible here rather than something this function has to check for).
+//
+// Unlike styleChip, this sits on the HUD band, which is light in bright and
+// dark in grim (and always dark on the flat fallback gradient — see the
+// comment on `P` in drawHUD) — so the two swatches carry their OWN fixed
+// dark/light fill with an opposite-toned rim, rather than reading ink off
+// pal(), and stay legible regardless of what's behind them. Only the active
+// ring uses `P`, the same inkPal('uiHud') already computed in drawHUD, so it
+// tracks the same light/dark split as the WAVE/SCORE/KEEP text beside it.
+const SWATCH = { grim: { fill: '#2b2721', rim: 'rgba(255,255,255,0.55)' },
+                 bright: { fill: '#f6dfa8', rim: 'rgba(0,0,0,0.45)' } };
+function styleToggle(cx, cy, w, h, P) {
+  const hitW = w, hitH = TOUCH_MIN, x = cx - w / 2, y = cy - h / 2;
+  ctx.fillStyle = 'rgba(0,0,0,0.28)';
+  roundRect(ctx, x, y, w, h, h / 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)'; ctx.lineWidth = 1;
+  roundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, h / 2 - 0.5); ctx.stroke();
+  const r = h * 0.28, gx = x + w * 0.28, bx2 = x + w * 0.72;
+  for (const [name, sx] of [['grim', gx], ['bright', bx2]]) {
+    const sw = SWATCH[name];
+    ctx.beginPath(); ctx.arc(sx, cy, r, 0, Math.PI * 2);
+    ctx.fillStyle = sw.fill; ctx.fill();
+    ctx.lineWidth = 1.2; ctx.strokeStyle = sw.rim; ctx.stroke();
+    if (artStyle === name) {
+      ctx.beginPath(); ctx.arc(sx, cy, r + 3.5, 0, Math.PI * 2);
+      ctx.strokeStyle = P.hudWave; ctx.lineWidth = 2; ctx.stroke();
+    }
+  }
+  return { x: cx - hitW / 2, y: cy - hitH / 2, w: hitW, h: hitH };
+}
+function styleChip(cx, cy, w, h, active, label) {
+  const hitH = TOUCH_MIN, x = cx - w / 2, y = cy - h / 2;
+  ctx.fillStyle = active ? 'rgba(160,200,255,0.24)' : 'rgba(8,11,18,0.55)';
+  roundRect(ctx, x, y, w, h, h / 2); ctx.fill();
+  ctx.strokeStyle = active ? 'rgba(190,220,255,0.9)' : 'rgba(255,255,255,0.20)';
+  ctx.lineWidth = active ? 1.6 : 1;
+  roundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, h / 2 - 0.5); ctx.stroke();
+  txtSp(label, cx, cy + 4, 11, active ? '#ffffff' : 'rgba(255,255,255,0.65)', 1.2);
+  return { x, y: cy - hitH / 2, w, h: hitH };
+}
+// This screen MEASURES before it draws, which the rest of the file does not do
+// and which is worth the extra pass. Every other overlay is a plate and a button
+// against a fraction of H; the title screen is a six-item column, and a column
+// only fits by accident unless something knows its total height before the first
+// item goes down. It did fit by accident for a while: `small` compacted
+// everything below H=700 and the full-size stack fit at 844, so the two sizes
+// anyone tests both worked. At H=780 the button hung 13px off the bottom edge.
+// So the flexible term is identified up front (the banner's height, which is the
+// largest single item and the one with no correct proportion to violate) and
+// spent down to whatever is left after the fixed items have taken theirs.
+function drawTitle(now) {
+  veil(0.7);
+  const cx = W / 2, small = H < 700;
+  // The 46 floor is the "‹ Arcade" link, which is a fixed DOM element outside the
+  // canvas and so is invisible to every layout number in here. It occupies y 8..40
+  // in the top-left corner. On a tall screen the fraction clears it on its own; at
+  // H=640 it resolves to 28.8 and the banner's rod came up underneath the pill.
+  const topY = Math.max(H * (small ? 0.045 : 0.075), 46);
+  const wordSize = small ? Math.min(32, W * 0.086) : Math.min(44, W * 0.112);
+  const tagSize = 12.5;
+  const crestSize = Math.min(50, H * 0.058);
+
+  // ---- measure ----
+  let bw = 0, natural = 0;
+  if (sprites.uiBanner) {
+    // Banner width comes from the WORDMARK's measured pixel width, not a
+    // fraction of W. A fraction of W drew a banner nearly a screen wide on a
+    // desktop window — a tablecloth with two small words on it — because
+    // nothing about "FIRING LINE" gets any wider just because the browser did.
+    ctx.font = '800 ' + wordSize + 'px ' + FONT;
+    let textW = -3;
+    for (const c of 'FIRING LINE') textW += ctx.measureText(c).width + 3;
+    bw = Math.min(W * 0.92, textW + 68);
+    // 0.86 of the cloth's natural aspect is where it starts, before any fitting.
+    // Drawn true, a banner wide enough to carry the wordmark is 240px tall on a
+    // 390x844 phone: 28% of the screen spent hanging two words, and the stack
+    // below it could not clear the bottom edge.
+    natural = bw * sprites.uiBanner.height / sprites.uiBanner.width * 0.86;
+  } else {
+    natural = wordSize + (small ? 40 : 54);       // plain wordmark, not flexible
+  }
+
+  const lw = Math.min(small ? 44 : 58, W * (small ? 0.122 : 0.16)),
+        lh = Math.min(small ? 58 : 84, H * (small ? 0.078 : 0.10));
+  const cornerScale = small ? 0.40 : 0.46;
+  const lineStep = small ? 16.5 : 18.5;
+  // The plate's own frame is CORNER_SCALE * UI_PLATE_SRC.t tall at top and
+  // bottom (a nine-slice's top/bottom EDGE strips share the corners' height),
+  // so the first baseline has to clear that or "Raiders are walking..." sits
+  // half-behind riveted iron. linePad is that clearance, not a round number.
+  const linePad = UI_PLATE_SRC.t * cornerScale + 9;
+  const plateW = Math.min(336, W * 0.86);
+  const plateH = linePad * 2 + 6 * lineStep + (small ? 13 : 14);
+  // The style picker's visible footprint is smaller than its 44px hit rect
+  // (see styleChip below), but NOT so much smaller that the reservation can
+  // just be chipGap + chipH: the hit rect is centred on the pill, so its own
+  // bottom edge sits chipH/2 + TOUCH_MIN/2 below that centre, not chipH/2.
+  // Reserving only chipGap+chipH first shipped at 1px of clearance on a
+  // 320x568 screen — not negative, so the button-only assertion this task
+  // cares about still passed, but one CSS rounding away from the hit rect's
+  // OWN bottom edge landing in the safe-area strip H is there to keep clear
+  // of. chipReserve below is the real distance from the button's bottom
+  // edge to the hit rect's bottom edge, not the pill's.
+  //
+  // chipGap/chipH shrink under `small` for a second, unrelated reason: at
+  // 320x568 the banner is already pinned to its own hard floor (0.62 of
+  // fitted height — see `bh` below) before the chip row is even added, so
+  // growing `below` further can't buy any of it back by shrinking the
+  // banner the way it does at every taller size. Whatever the chip row
+  // costs at that point comes straight out of bottom clearance, 1:1. The
+  // fix is the same one the rest of this measure pass already uses for
+  // every other term — spend less on `small` — rather than inventing a
+  // second mechanism just for the picker.
+  const chipGap = small ? 10 : 14, chipH = small ? 26 : 30;
+  const chipReserve = chipGap + chipH / 2 + TOUCH_MIN / 2;
+  // everything under the banner, all of it fixed
+  const below = (small ? 8 : 16) + lw * 0.68 * 1.34 + (small ? 10 : 16) + lh
+              + (small ? 24 : 32) + plateH + (small ? 12 : 18) + 58 + chipReserve + 24;
+
+  // The crest is heraldry; the diagram is the game's one-sentence pitch and the
+  // copy is what a first-time player reads before tapping play. So when the
+  // column runs long the crest is what goes, and only once squashing the cloth
+  // to 0.62 of its fitted height has failed to find the room on its own.
+  let crest = !!sprites.uiCrest && !small;
+  const room = c => H - (topY + (c ? crestSize + 6 : 0) + below);
+  if (crest && room(true) < natural * 0.62) crest = false;
+  const bh = Math.max(natural * 0.62, Math.min(natural, room(crest)));
+
+  // ---- draw ----
+  let y = topY;
+  if (crest) { drawSprite(sprites.uiCrest, cx, y + crestSize, crestSize); y += crestSize + 6; }
+  if (sprites.uiBanner) {
+    ctx.drawImage(sprites.uiBanner, cx - bw / 2, y, bw, bh);
+    // 40% down the cloth field clears the rod and its cast shadow at the top;
+    // centring the wordmark at 50% (the field's visual middle) sat it right on
+    // the frayed hem instead — the hem eats more of the banner's height than
+    // the rod does, so the field's midpoint is not the cloth's midpoint.
+    const wy = y + bh * 0.40;
+    txtSp('FIRING LINE', cx, wy, wordSize, pal().bannerWord, 3);
+    txt('pyramid solitaire meets lane defense', cx, wy + tagSize + 9, tagSize, pal().bannerTag);
+  } else {
+    txtSp('FIRING LINE', cx, y + wordSize, wordSize, pal().word, 3);
+    txt('pyramid solitaire meets lane defense', cx, y + wordSize + 24, tagSize, pal().tag);
+  }
+  y += bh + (small ? 8 : 16);
+
+  const stripTop = y + lw * 0.68 * 1.34 + (small ? 10 : 16);
+  drawLaneDiagram(cx, stripTop, lw, lh);
+  y = stripTop + lh + (small ? 24 : 32);
+
+  // Promo copy, not a manual. This screen used to carry nine lines of rules,
+  // including the damage formula and the cost of drawing from the pile, and it
+  // read like documentation for a game nobody had agreed to play yet. All three
+  // of those rules are already taught on the board during wave one by
+  // drawTutorial, at the moment each one first matters, which is where a rule
+  // actually lands. So the title screen gets to sell instead of explain.
+  // (The old copy also promised "five shots at five lanes" while LANES has been
+  // 3 for as long as the constant has existed.)
+  // plate() falls back to a translucent dark box when ui-plate fails to
+  // load, in both styles — inkPal keeps this copy on grim's light values
+  // whenever that's the box actually on screen, dark bright ink on a dark
+  // fallback box being just as invisible as it is on drawHUD/drawPanel.
+  const P = inkPal('uiPlate');
+  const lines = [
+    ['Raiders are walking on your gate.', P.lineWhite],
+    ['Every card you cut is a shot downrange.', P.lineGreen],
+    ['', ''],
+    ['Chain the cuts to hit harder.', P.linePurple],
+    ['Aim by choosing where you cut.', P.linePurple],
+    ['', ''],
+    ['Nothing moves until you play.', P.lineBlue]
+  ];
+  // plateH was measured above against a hardcoded 6 gaps; if a line is ever added
+  // to or removed from `lines`, the measure pass and the draw pass disagree and
+  // the copy runs off the plate. Cheap to assert, expensive to notice by eye.
+  if (lines.length !== 7) console.warn('drawTitle: plateH measured for 7 lines, got', lines.length);
+  plate(cx, y, plateW, plateH, cornerScale);
+  let ly = y + linePad + (small ? 12 : 13);
+  for (const [s, c] of lines) {
+    if (s) txt(s, cx, ly, Math.min(14.5, W * 0.038), c);
+    ly += lineStep;
+  }
+  y += plateH + (small ? 12 : 18);
+
+  // This used to be "min(H-96, max(y+26, H*0.70))" and left a large dead gap
+  // between the last copy line and the button at 390x844, because H*0.70 won
+  // that max() on any screen tall enough for the copy to finish early. The
+  // button now sits a fixed distance under the plate it just drew, with H*0.70
+  // only as a FLOOR for short screens.
+  // There is deliberately NO upper clamp. There used to be a min(H-96, ...) as a
+  // keep-off-the-bottom guard, and it did the opposite of guarding: when the
+  // stack above ran long, H-96 won the min() and pulled the button UP into the
+  // copy plate's bottom rivets. A clamp that resolves a shortage of space by
+  // stacking two things in it is not a guard. Anything that would overflow the
+  // bottom has to be fixed further up the screen, where the height was spent.
+  const by = Math.max(y, H * (small ? 0.74 : 0.66));
+  ui.play = button(cx - 106, by, 212, 58, 'HOLD THE LINE', best ? 'best ' + best : '');
+  // Two chips, one style each. chipReserve was already spent out of `below`
+  // above so the button can't be pushed off the bottom edge by a row this
+  // measure pass didn't know about. The pill itself still centres chipGap +
+  // chipH/2 below the button — chipReserve only changed how much of that
+  // gets counted against the layout, not where the pill actually sits.
+  const chipW = 100, chipCY = by + 58 + chipGap + chipH / 2;
+  ui.styleGrim = styleChip(cx - 6 - chipW / 2, chipCY, chipW, chipH, artStyle === 'grim',
+                            STYLES.grim.label.toUpperCase());
+  ui.styleBright = styleChip(cx + 6 + chipW / 2, chipCY, chipW, chipH, artStyle === 'bright',
+                              STYLES.bright.label.toUpperCase());
+}
+// The two end-screen plates size themselves around their own text now. The old
+// numbers (top at y-44, height 118) were tuned against a flat translucent rect,
+// which has no thickness, so any y that put the text inside the box was correct.
+// The art plate spends CORNER * UI_PLATE_SRC.t on iron at the top and the same
+// again at the bottom, and both screens were laid out to the OUTER box: "WAVE
+// HELD" sat with its cap-height on the top strap and "score" hung off the bottom
+// one. So the plate is derived from the content instead of guessed at: measure
+// from the tallest line's cap to the last baseline, add the frame, add padding.
+const PLATE_CORNER = 0.46;
+function statPlate(cx, capTop, lastBaseline, w) {
+  const frame = UI_PLATE_SRC.t * PLATE_CORNER;      // top and bottom strap, each
+  const top = capTop - frame - 10;
+  plate(cx, top, w, (lastBaseline + 6) - capTop + (frame + 10) * 2, PLATE_CORNER);
+}
+function drawCleared(now) {
+  veil(0.72);
+  const cx = W / 2, y = H * 0.32, P = inkPal('uiPlate');
+  const ts = Math.min(34, W * 0.086);
+  statPlate(cx, y - ts * 0.74, y + 54, Math.min(340, W * 0.86));
+  txtSp('WAVE HELD', cx, y, ts, P.clearedHead, 2.4);
+  txt('keep ' + keepHP + '   killed ' + kills + '   through ' + leaked, cx, y + 30, 14, P.clearedStat);
+  txt('score ' + score, cx, y + 54, 16, P.clearedScore);
+  ui.next = button(cx - 100, H * 0.60, 200, 58, 'NEXT WAVE', 'wave ' + (waveIdx + 2));
+}
+function drawOver(now) {
+  veil(0.76);
+  const cx = W / 2, won = state === 'won', y = H * 0.30, P = inkPal('uiPlate');
+  const ts = Math.min(34, W * 0.088);
+  statPlate(cx, y - ts * 0.74, y + 80, Math.min(340, W * 0.86));
+  txtSp(won ? 'THE LINE HELD' : 'THE GATE FELL', cx, y, ts,
+        won ? P.overHeadGood : P.overHeadBad, 2.2);
+  txt('score ' + score, cx, y + 34, 22, P.overScore);
+  txt('best ' + best + (newBest ? '  ★ new' : ''), cx, y + 58, 14,
+      newBest ? P.overBestNew : P.overBestDim);
+  txt('killed ' + kills + '   let through ' + leaked, cx, y + 80, 13, P.overStat);
+  ui.restart = button(cx - 96, H * 0.62, 192, 58, 'AGAIN');
+}
+function drawTutorial(now) {
+  if (state !== 'play' || waveIdx > 0 || tutorial <= 0) return;
+  // down on the road, not at btTop — there it sat exactly on the bottom row's
+  // muzzle bands and hid the one thing the first message is telling you to look at
+  const y = btTop + (btBot - btTop) * 0.42;
+  const msg = tutorial === 3 ? 'tap a card one rank above or below your pick'
+            : tutorial === 2 ? 'the stripe under a card is the lane it fires into'
+            : 'a new pick from the pile walks them one cell. chain instead';
+  ctx.fillStyle = 'rgba(5,7,12,0.8)';
+  roundRect(ctx, W / 2 - Math.min(202, W * 0.47), y - 15, Math.min(404, W * 0.94), 26, 13); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)'; ctx.lineWidth = 1;
+  roundRect(ctx, W / 2 - Math.min(202, W * 0.47), y - 15, Math.min(404, W * 0.94), 26, 13); ctx.stroke();
+  txt(msg, W / 2, y + 3, Math.min(13, W * 0.034), '#dbe8ff');
+}
+
+function render(now) {
+  // Everything is POSITIONED against H, which stops above the home indicator, but
+  // everything is PAINTED against CH, the full height of the element. Clearing only
+  // to H leaves whatever was in that strip on the previous frame sitting there for
+  // good, which is exactly what it looked like: a band of stale pixels along the
+  // bottom edge that never redrew.
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.clearRect(0, 0, W, CH);
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * 9 * shake, (Math.random() - 0.5) * 9 * shake);
+  if (sprites.bg) drawCover(sprites.bg, 0, 0, W, CH);
+  else { ctx.fillStyle = '#161c2a'; ctx.fillRect(0, 0, W, CH); }
+  // The wash and the vignette are per-style, and they have to be. Both numbers
+  // were picked to make a grimdark battlefield sit back far enough that white
+  // cards read on top of it, and applied unchanged to the bright set they turned
+  // a sunny green field into dark olive mud — the one thing that set exists not
+  // to be. Nothing in play depends on them for contrast (every string is either
+  // on a plate, on the HUD band, or carries its own shadow), so the bright style
+  // takes about a quarter of the wash and half the vignette.
+  // veil() is deliberately NOT part of this. It is the curtain under the title
+  // and end screens, the bright palette's no-banner fallback text is light
+  // BECAUSE it lands on that curtain, and a dark overlay behind a bright plate is
+  // a real design choice rather than an oversight.
+  const p = pal();
+  ctx.fillStyle = p.wash; ctx.fillRect(0, 0, W, CH);
+  const vg = ctx.createRadialGradient(W / 2, H * 0.46, Math.min(W, H) * 0.30,
+                                      W / 2, H * 0.46, Math.max(W, H) * 0.74);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, p.vignette);
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, CH);
+  if (state !== 'title') {
+    drawLaneBands(now);
+    drawBoard(now);
+    drawBattlefield(now);
+    drawGate(now);
+    drawPanel(now);
+    drawHUD(now);
+    drawFX(now);
+    drawTutorial(now);
+  }
+  ctx.restore();
+  if (state === 'title') drawTitle(now);
+  else if (state === 'cleared') drawCleared(now);
+  else if (state === 'won' || state === 'lost') drawOver(now);
+}
+
+function paintError(msg) {
+  try {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#0e1017';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#ffb3a7';
+    ctx.font = '13px monospace';
+    ctx.textAlign = 'left';
+    const words = String(msg).split(' ');
+    let line = '', y = 40;
+    for (const w of words) {
+      if ((line + w).length > 42) { ctx.fillText(line, 16, y); y += 18; line = ''; }
+      line += w + ' ';
+    }
+    ctx.fillText(line, 16, y);
+    ctx.fillText('(reload to retry)', 16, y + 28);
+  } catch (e) {}
+}
+
+let last = 0;
+function frame(t) {
+  try {
+    const dt = Math.min(60, t - last || 16);
+    last = t;
+    shake = Math.max(0, shake - dt / 260);
+    hpFlash = Math.max(0, hpFlash - dt / 200);
+    for (let r = 0; r < slots.length; r++)
+      for (let i = 0; i < slots[r].length; i++) {
+        const c = slots[r][i];
+        if (c && c.shake > 0) c.shake = Math.max(0, c.shake - dt / 220);
+      }
+    for (let i = dying.length - 1; i >= 0; i--) if (t - dying[i].t0 > 500) dying.splice(i, 1);
+    for (let i = parts.length - 1; i >= 0; i--) if (t - parts[i].t0 > parts[i].life) parts.splice(i, 1);
+    for (let i = floaters.length - 1; i >= 0; i--) if (t - floaters[i].t0 > 900) floaters.splice(i, 1);
+    for (let i = shots.length - 1; i >= 0; i--) if (t - shots[i].t0 > 300) shots.splice(i, 1);
+    for (let i = rings.length - 1; i >= 0; i--)
+      if (t - rings[i].t0 > rings[i].life) rings.splice(i, 1);
+    render(t);
+  } catch (e) { paintError(e && e.message ? e.message : String(e)); return; }
+  requestAnimationFrame(frame);
+}
+
+window.__fl = () => ({ state, slots, lanes, blade, stock, keepHP, score, kills, leaked,
+                       waveIdx, chain, turn, spawned, cardsLeft: cardsLeft(), hasCut: hasCut() });
+
+layout();
+loadAssets().then(() => { layout(); requestAnimationFrame(frame); })
+            .catch(e => { layout(); requestAnimationFrame(frame); });
+</script>
+</body>
+</html>
