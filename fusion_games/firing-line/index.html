@@ -88,12 +88,32 @@ const EQUAL_OK = false;
 // 48% -> 40% at floors 1, 2, 3); arrival rate barely touched it, because the
 // problem is not how fast the road refills but that it does not refill AT ALL
 // while a chain is running. Floor 2/3/3 also cuts a run from 220 taps to ~160.
-// Re-cut when the clock moved onto the draw. The rank band is a rank WIDER (5,
-// not 4), which makes all five pieces of ordnance appear from the first wave
-// instead of only the last. `rate` and `hp` both went UP: with the pile absorbing
-// bad luck the player now fires about 2.6 shots per step, which is gentler than
-// the old clock's 1.0, so the raiders had to be given the difference back or every
-// bot won every run. dmg followed, 9/11/13 -> 11/13/15.
+// Re-cut when the clock moved onto the draw. `rate` and `hp` both went UP: with
+// the pile absorbing bad luck the player now fires about 2.6 shots per step, which
+// is gentler than the old clock's 1.0, so the raiders had to be given the
+// difference back or every bot won every run. dmg followed, 9/11/13 -> 11/13/15.
+//
+// THE BAND IS NOW THE WHOLE DECK — every wave is A..K. Three things follow, and
+// they are the reason the numbers below moved:
+//  1. Matching got much harder. Under strict +/-1 the chance a random card cuts a
+//     given rank is 2(B-1)/B^2, so a 13-rank band scores 0.154 against the old
+//     5-rank band's 0.320 — LESS THAN HALF. Fewer cuts on the board means shorter
+//     chains, and chain length IS shots-per-enemy-step, so the player lost about a
+//     quarter of their throughput before anything else was touched.
+//  2. `dens` and `stock` are what buy it back, not `hp`. A fuller board exposes
+//     more cards to match against, and a deeper pile is a more thorough rummage
+//     (the search cap is stock+reload). Both attack the cause; hp only papers over
+//     the symptom. dens 0.80/0.78/0.76 -> 0.92/0.90/0.88, stock 24 -> 44,
+//     reload 18 -> 32. The pile also HAS to get deeper simply to keep REGROUP an
+//     event: a draw now burns roughly twice the cards it used to.
+//  3. Mean damage flattened. Rank is damage, so the old bands averaged 5/7/9 per
+//     wave and every wave now averages 7. Wave one's shots got ~40% harder and
+//     wave three's ~22% softer, which is why hp escalates more gently than it did
+//     (16/20/24 -> 18/21/24) — the escalation that used to ride on the band has to
+//     come from hp, rate, dmg and roster now, and those were already carrying it.
+// These numbers are REASONED, NOT MEASURED. The originals came out of five sweeps
+// (NOTES.md); the harness that ran them is not in the repo. Treat the wave line as
+// a starting point until it is rebuilt and re-swept.
 // The pile is much deeper than it was (24, refilling 18) and that is not only
 // cosmetic: the rummage's safety cap is stock+reload, so a deeper pile is also a
 // more thorough search. Going from 10 to 24 moved the skilled bots from 72% to 90%
@@ -101,9 +121,9 @@ const EQUAL_OK = false;
 // At the old size of 10 a REGROUP also fired roughly every third draw, far too
 // often for something that is supposed to read as an event.
 const WAVES = [
-  { roster: 14, rate: 0.550, hp: 16, dmg: 11, lo: 3, hi:  7, stock: 24, reload: 18, dens: 0.80, floor: 2 },
-  { roster: 18, rate: 0.595, hp: 20, dmg: 13, lo: 5, hi:  9, stock: 24, reload: 18, dens: 0.78, floor: 3 },
-  { roster: 22, rate: 0.640, hp: 24, dmg: 15, lo: 7, hi: 11, stock: 24, reload: 18, dens: 0.76, floor: 3 }
+  { roster: 14, rate: 0.550, hp: 18, dmg: 11, lo: 1, hi: 13, stock: 44, reload: 32, dens: 0.92, floor: 2 },
+  { roster: 18, rate: 0.595, hp: 21, dmg: 13, lo: 1, hi: 13, stock: 44, reload: 32, dens: 0.90, floor: 3 },
+  { roster: 22, rate: 0.640, hp: 24, dmg: 15, lo: 1, hi: 13, stock: 44, reload: 32, dens: 0.88, floor: 3 }
 ];
 
 /* ============================ PURE GAME LOGIC ============================ */
@@ -115,9 +135,9 @@ function newCard(lo, hi) {
 }
 function ranksMatch(a, b) {
   const d = Math.abs(a - b);
-  if (d === 1 || d === 12) return true;    // ace wraps K-A-2
-  return EQUAL_OK && d === 0;
-}
+  if (d === 1 || d === 12) return true;    // ace wraps K-A-2 — LIVE since the band
+  return EQUAL_OK && d === 0;              // went A..K; it was dead code before,
+}                                          // because no wave dealt a 1, 2, Q or K.
 function cutList(rank) {
   const out = [];
   for (let r = 1; r <= 13; r++) if (ranksMatch(rank, r)) out.push(r);
@@ -776,8 +796,8 @@ async function loadAssets() {
       catch (e) { sprites[k] = null; artLimited = true; }
       return;
     }
-    if (k === 'weapons') {                                // one sheet, five icons
-      try { weaponCells = sliceSheet(keyMagentaDespill(img), 3, 2, 5); }
+    if (k === 'weapons') {                          // one sheet, WEAPON_N icons
+      try { weaponCells = sliceSheet(keyMagentaDespill(img), 4, 2, WEAPON_N); }
       catch (e) { weaponCells = null; artLimited = true; }
       return;
     }
@@ -1441,15 +1461,31 @@ function drawRankPip(x, y, w, rank, suit) {
    is a direct read of how hard the shot lands. The projectile is drawn in the
    card's LANE colour and everything else in ink, so the thing that actually
    flies is the thing that tells you where it flies to.                      */
-// Tier is the rank's position WITHIN THE WAVE'S BAND, not its absolute value.
-// Tied to absolute rank, a wave's four ranks only ever produced two different
-// weapons and the board looked like one repeated glyph; this way all four are on
-// screen at once and the piece reads as "how heavy is this shot, here, now" —
-// which is the only comparison the player is actually making. The last wave
-// shifts the whole set up one, so the ordnance escalates with the waves too.
+// Tier is the rank's position within the band, scaled onto the ordnance sheet.
+//
+// This used to be `rank - lo` with a +1 shift on the last wave, which was correct
+// while a band was 5 ranks and the sheet had 5 icons: the two lined up 1:1. Both
+// halves of that are now wrong. The band is 13 ranks, so a raw subtraction clamps
+// everything from 8 upward onto the last icon — six ranks sharing one glyph, which
+// is the exact "one repeated glyph" failure the relative mapping was introduced to
+// fix. And the per-wave shift is meaningless once every wave has the same band.
+//
+// So it scales instead of subtracting, and WEAPON_N is read off the sheet rather
+// than hardcoded — if the sheet is ever regenerated at a different cell count this
+// follows it without a second edit.
+//
+// Why 7 icons and not 13: the rank pip on the card already states the exact damage,
+// so the ordnance is a COARSE read — "how heavy is this shot" — and does not need
+// to be injective. It does need to survive being drawn at 40px, which is where the
+// first sheet failed (crossbow and ballista were the same silhouette at size, see
+// NOTES.md). Seven gives each silhouette roughly twice the design room thirteen
+// would, against a distinction the player is not asked to make anyway.
+const WEAPON_N = 7;
 function weaponTier(rank) {
   const w = WAVES[waveIdx];
-  return Math.max(0, Math.min(4, rank - w.lo + (waveIdx >= WAVES.length - 1 ? 1 : 0)));
+  const span = w.hi - w.lo + 1;
+  const n = weaponCells ? weaponCells.length : WEAPON_N;
+  return Math.max(0, Math.min(n - 1, ((rank - w.lo) * n / span) | 0));
 }
 const INK = '#2c2114', INK_SOFT = 'rgba(44,33,20,0.55)', BRASS = '#e0a63c';
 // one arrow in a unit box, pointing down; u() maps unit space to the card
@@ -1475,7 +1511,14 @@ function drawWeapon(bx, by, bw, bh, rank, shot, dim) {
     ctx.restore();
     return;
   }
-  drawWeaponProc(bx, by, bw, bh, tier, shot, dim);
+  // The procedural set is five shapes and the sheet is seven, so the fallback gets
+  // its own squeeze — without it every tier from 4 up lands in the final `else` and
+  // the top three ranks all draw the same cannon. Only the file:// tainted-canvas
+  // path ever sees this, but that path is exactly where a repeated glyph is least
+  // affordable: there is no art to carry the difference.
+  const PROC_N = 5;
+  const n = weaponCells ? weaponCells.length : WEAPON_N;
+  drawWeaponProc(bx, by, bw, bh, ((tier * PROC_N / n) | 0), shot, dim);
 }
 // Procedural stand-ins, used when the sheet can't be keyed — which is exactly the
 // file:// tainted-canvas path the other four sprites already fall back through.
@@ -2322,7 +2365,7 @@ function drawLaneDiagram(cx, stripTop, lw, lh) {
   ctx.shadowColor = rgba(LANE_RGB[2], 0.9); ctx.shadowBlur = 16;
   drawCardShell(cxx, cyy, cw, ch);
   ctx.restore();
-  drawRankPip(cxx, cyy, cw, 5, 1);         // a rank from wave one's own band
+  drawRankPip(cxx, cyy, cw, 5, 1);         // any rank is in band now; 5 is mid-sheet
   drawWeapon(cxx + cw * 0.10, cyy + ch * 0.31, cw * 0.80, ch * 0.53, 5, LANE_COL[2], false);
   ctx.fillStyle = LANE_COL[2];
   roundRect(ctx, cxx + cw * 0.09, cyy + ch - 10, cw * 0.82, 6, 3); ctx.fill();
